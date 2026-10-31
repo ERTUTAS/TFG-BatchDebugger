@@ -52,7 +52,7 @@ export async function instrumentBatch(path: string): Promise<string> {
     const linesToInstrument = new Set<number>();
     const batchVariableNames = new Set<string>();
 
-    visitAst(tree.rootNode, originalCode, linesToInstrument, batchVariableNames);
+    visitAst(tree.rootNode, linesToInstrument, batchVariableNames);
 
     const out: string[] = [];
 
@@ -92,11 +92,10 @@ export async function instrumentBatch(path: string): Promise<string> {
  * Visita los nodos del AST y determina qué líneas instrumentar y qué variables extraer
  *
  * @param node Nodo del AST
- * @param originalCode Codigo batch
  * @param linesToInstrument Conjunto de líneas a instrumentar
  * @param batchVariableNames Conjunto de nombres de variables
  */
-function visitAst(node: Parser.SyntaxNode, originalCode: string,
+function visitAst(node: Parser.SyntaxNode,
     linesToInstrument: Set<number>, batchVariableNames: Set<string>): void {
 
     if (!node.isMissing) {
@@ -104,11 +103,11 @@ function visitAst(node: Parser.SyntaxNode, originalCode: string,
             linesToInstrument.add(node.startPosition.row);
         }
 
-        extractVariables(node, originalCode, batchVariableNames);
+        extractVariables(node, batchVariableNames);
     }
 
     for (const child of node.children) {
-        visitAst(child, originalCode, linesToInstrument, batchVariableNames);
+        visitAst(child, linesToInstrument, batchVariableNames);
     }
 }
 
@@ -117,30 +116,29 @@ function visitAst(node: Parser.SyntaxNode, originalCode: string,
  * de la variable y lo añade al conjunto de nombres de variables batchVariableNames
  *
  * @param node Nodo del AST del que se extrae la variable
- * @param originalCode Codigo batch
  * @param batchVariableNames Conjunto de nombres de variables
  */
-function extractVariables(node: Parser.SyntaxNode, originalCode: string, batchVariableNames: Set<string>): void {
+function extractVariables(node: Parser.SyntaxNode, batchVariableNames: Set<string>): void {
     if (node.type !== 'variable_assignment') { return; }
 
     for (const child of node.children) {
         if (child.type === 'variable_name') {
-            const variableName = originalCode.slice(child.startIndex, child.endIndex).trim();
+            const variableName = child.text.trim();
 
             if (variableName.length > 0) {
                 batchVariableNames.add(variableName);
             }
         }
         else if (child.type === 'arithmetic_assignment') {
-            const assignmentText = originalCode.slice(child.startIndex, child.endIndex).trim();
-            // TODO que funcione cuando se hace un set aritmetico con varios valores
-            // Ejemplo: set /a var1=var2,var3=var3
-            const match = assignmentText.match(
-                /^\/a\s+([^=\s]+)\s*=/
-            );
-
-            if (match) {
-                batchVariableNames.add(match[1]);
+            const arithmeticChild = child.lastChild;
+            if (arithmeticChild && arithmeticChild.type === 'arithmetic_expression') {
+                const expressions = arithmeticChild.text.split(',');
+                for (const expr of expressions) {
+                    const variableName = expr.split(/[=+\-*/%<>&^|]/)[0].trim();
+                    if (variableName.length > 0) {
+                        batchVariableNames.add(variableName);
+                    }
+                }
             }
         }
     }

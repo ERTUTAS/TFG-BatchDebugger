@@ -1,31 +1,33 @@
-
-import * as fs from 'fs';
-import Parser from 'tree-sitter';
+import * as fs from "fs";
+import Parser from "tree-sitter";
 
 const INSTRUMENTABLE_NODES = new Set([
-    'variable_assignment',
-    'echo_off',
-    'if_stmt',
-    'for_stmt',
-    'call_stmt',
-    'goto_stmt',
-    'exit_stmt',
-    'setlocal_stmt',
-    'endlocal_stmt',
-    'cmd'
+  "variable_assignment",
+  "echo_off",
+  "if_stmt",
+  "for_stmt",
+  "call_stmt",
+  "goto_stmt",
+  "exit_stmt",
+  "setlocal_stmt",
+  "endlocal_stmt",
+  "cmd",
 ]);
 
-export const DEBUG_VAR: string = '__BATCH_DEBUG_VAR__';
-export const TRACE_LINE: string = '__TRACE_LINE__';
-export const VARS_START: string = '__VARS_START__';
-export const VARS_END: string = '__VARS_END__';
+export const DEBUG_VAR: string = "__BATCH_DEBUG_VAR__";
+export const TRACE_LINE: string = "__TRACE_LINE__";
+export const VARS_START: string = "__VARS_START__";
+export const VARS_END: string = "__VARS_END__";
+export const FOR_VAR: string = "__FOR_VAR__";
+export const FOR_END: string = "__FOR_END__";
 
 /*
 Evita que TypeScript convierta import() en require()
 cuando el proyecto se compila como CommonJS.
 */
-const nativeImport = new Function('specifier', 'return import(specifier)') as (specifier: string) => Promise<any>;
-
+const nativeImport = new Function("specifier", "return import(specifier)") as (
+  specifier: string,
+) => Promise<any>;
 
 /**
  * Instrumenta un archivo .bat para facilitar su depuración
@@ -34,58 +36,78 @@ const nativeImport = new Function('specifier', 'return import(specifier)') as (s
  * @returns Archivo .bat modificado para facilitar su depuracion
  */
 export async function instrumentBatch(path: string): Promise<string> {
-    const originalCode = fs.readFileSync(path, 'utf8');
-    const lines = originalCode.split(/\r?\n/);
+  const originalCode = fs.readFileSync(path, "utf8");
+  const lines = originalCode.split(/\r?\n/);
 
-    // Creacion del parser de Tree-sitter para Batch
-    const batchModule = await nativeImport('tree-sitter-batch');
-    const Batch = batchModule.default ?? batchModule;
+  // Creacion del parser de Tree-sitter para Batch
+  const batchModule = await nativeImport("tree-sitter-batch");
+  const Batch = batchModule.default ?? batchModule;
 
-    const parser = new Parser();
-    parser.setLanguage(Batch);
-    const tree = parser.parse(originalCode);
+  const parser = new Parser();
+  parser.setLanguage(Batch);
+  const tree = parser.parse(originalCode);
 
-    // Muestra arbol en consola para comprobacion
-    console.log(tree.rootNode.toString());
+  // Muestra arbol en consola para comprobacion
+  console.log(tree.rootNode.toString());
 
-    // Conjuntos para almacenar las lineas a instrumentar y los nombres de variables
-    const linesToInstrument = new Set<number>();
-    const batchVariableNames = new Set<string>();
+  // Conjuntos para almacenar las lineas a instrumentar y los nombres de variables
+  const linesToInstrument = new Set<number>();
+  const batchVariableNames = new Set<string>();
 
-    visitAst(tree.rootNode, linesToInstrument, batchVariableNames);
+  visitAst(tree.rootNode, linesToInstrument, batchVariableNames);
 
-    const out: string[] = [];
+  const forBlocks: {
+    startRow: number;
+    endRow: number;
+    variable: string;
+  }[] = [];
 
-    // Hace un echo de todas las variables detectadas en el script completo al inicio
-    if (batchVariableNames.size > 0 ) {
-        for (const variableName of batchVariableNames) {
-            out.push(`@echo ${DEBUG_VAR}:${variableName}`);
-        }
+  collectForBlocks(tree.rootNode, forBlocks);
+
+  const out: string[] = [];
+
+  // Hace un echo de todas las variables detectadas en el script completo al inicio
+  if (batchVariableNames.size > 0) {
+    for (const variableName of batchVariableNames) {
+      out.push(`@echo ${DEBUG_VAR}:${variableName}`);
+    }
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    // Si nos encontramos una linea hacemos echo para indicar el numero de linea
+    // y hacemos un pause para que el runtime pueda usar breakpoints
+    if (linesToInstrument.has(i)) {
+      out.push(`@echo ${TRACE_LINE}:${i + 1}`);
+      out.push("@pause >nul");
     }
 
-    for (let i = 0; i < lines.length; i++) {
-        // Si nos encontramos una linea hacemos echo para indicar el numero de linea
-        // y hacemos un pause para que el runtime pueda usar breakpoints
-        if (linesToInstrument.has(i)) {
-            out.push(`@echo ${TRACE_LINE}:${i + 1}`);
-            out.push('@pause >nul');
-        }
+    out.push(lines[i]);
 
-        out.push(lines[i]);
+    // Capturar la variable al comienzo de cada iteración.
+    for (const block of forBlocks) {
+      if (block.startRow === i) {
+        out.push(`@echo ${FOR_VAR}:${block.variable}=%%${block.variable}`);
+      }
 
-        // Tras escribir cada linea para que se ejecute de normal, añadimos un bloque
-        // que muestra todas las variables para controlar si alguna de las declaradas ha
-        // cambiado valor y así poder añadirla en el map de depuradores en el runtime
-        if (linesToInstrument.has(i)) {
-            out.push(`@echo ${VARS_START}`);
-            out.push('@set');
-            out.push(`@echo ${VARS_END}`);
-        }
+      // Eliminar la variable cuando termina el bloque FOR.
+      if (block.endRow === i) {
+        out.push(`@echo ${FOR_END}:${block.variable}`);
+      }
     }
 
-    const inst = path + ".instrumented.bat";
-    fs.writeFileSync(inst, out.join("\r\n"));
-    return inst;    
+    // Tras escribir cada linea para que se ejecute de normal, añadimos un bloque
+    // que muestra todas las variables para controlar si alguna de las declaradas ha
+    // cambiado valor y así poder añadirla en el map de depuradores en el runtime
+    if (linesToInstrument.has(i)) {
+      out.push(`@echo ${VARS_START}`);
+      out.push("@set");
+      out.push(`@echo ${VARS_END}`);
+    }
+  }
+
+  const inst = path + ".instrumented.bat";
+  fs.writeFileSync(inst, out.join("\r\n"));
+  return inst;
 }
 
 /**
@@ -95,20 +117,22 @@ export async function instrumentBatch(path: string): Promise<string> {
  * @param linesToInstrument Conjunto de líneas a instrumentar
  * @param batchVariableNames Conjunto de nombres de variables
  */
-function visitAst(node: Parser.SyntaxNode,
-    linesToInstrument: Set<number>, batchVariableNames: Set<string>): void {
-
-    if (!node.isMissing) {
-        if (INSTRUMENTABLE_NODES.has(node.type)) {
-            linesToInstrument.add(node.startPosition.row);
-        }
-
-        extractVariables(node, batchVariableNames);
+function visitAst(
+  node: Parser.SyntaxNode,
+  linesToInstrument: Set<number>,
+  batchVariableNames: Set<string>,
+): void {
+  if (!node.isMissing) {
+    if (INSTRUMENTABLE_NODES.has(node.type)) {
+      linesToInstrument.add(node.startPosition.row);
     }
 
-    for (const child of node.children) {
-        visitAst(child, linesToInstrument, batchVariableNames);
-    }
+    extractVariables(node, batchVariableNames);
+  }
+
+  for (const child of node.children) {
+    visitAst(child, linesToInstrument, batchVariableNames);
+  }
 }
 
 /**
@@ -118,28 +142,75 @@ function visitAst(node: Parser.SyntaxNode,
  * @param node Nodo del AST del que se extrae la variable
  * @param batchVariableNames Conjunto de nombres de variables
  */
-function extractVariables(node: Parser.SyntaxNode, batchVariableNames: Set<string>): void {
-    if (node.type !== 'variable_assignment') { return; }
+function extractVariables(
+  node: Parser.SyntaxNode,
+  batchVariableNames: Set<string>,
+): void {
+  if (node.type !== "variable_assignment") {
+    return;
+  }
 
-    for (const child of node.children) {
-        if (child.type === 'variable_name') {
-            const variableName = child.text.trim();
+  for (const child of node.children) {
+    if (child.type === "variable_name") {
+      const variableName = child.text.trim();
 
-            if (variableName.length > 0) {
-                batchVariableNames.add(variableName);
-            }
+      if (variableName.length > 0) {
+        batchVariableNames.add(variableName);
+      }
+    } else if (child.type === "arithmetic_assignment") {
+      const arithmeticChild = child.lastChild;
+      if (arithmeticChild && arithmeticChild.type === "arithmetic_expression") {
+        const expressions = arithmeticChild.text.split(",");
+        for (const expr of expressions) {
+          const variableName = expr.split(/[=+\-*/%<>&^|]/)[0].trim();
+          if (variableName.length > 0) {
+            batchVariableNames.add(variableName);
+          }
         }
-        else if (child.type === 'arithmetic_assignment') {
-            const arithmeticChild = child.lastChild;
-            if (arithmeticChild && arithmeticChild.type === 'arithmetic_expression') {
-                const expressions = arithmeticChild.text.split(',');
-                for (const expr of expressions) {
-                    const variableName = expr.split(/[=+\-*/%<>&^|]/)[0].trim();
-                    if (variableName.length > 0) {
-                        batchVariableNames.add(variableName);
-                    }
-                }
-            }
-        }
+      }
     }
+  }
+}
+
+/**
+ * Recorre los nodos del AST para detectar las estructuras FOR que contienen
+ * un bloque de instrucciones entre paréntesis y extrae su variable de iteración,
+ * junto con las líneas de inicio y fin del bloque.
+ *
+ * @param node Nodo del AST que se está visitando
+ * @param forBlocks Conjunto de bloques FOR detectados con su variable y límites
+ */
+function collectForBlocks(
+  node: Parser.SyntaxNode,
+  forBlocks: {
+    startRow: number;
+    endRow: number;
+    variable: string;
+  }[],
+): void {
+  if (node.type === "for_stmt") {
+    const variableNode = node.children.find(
+      (child) => child.type === "for_variable",
+    );
+
+    const blockNode = node.children.find(
+      (child) => child.type === "parenthesized",
+    );
+
+    if (
+      variableNode &&
+      blockNode &&
+      blockNode.startPosition.row < blockNode.endPosition.row
+    ) {
+      forBlocks.push({
+        startRow: blockNode.startPosition.row,
+        endRow: blockNode.endPosition.row,
+        variable: variableNode.text.trim().replace(/^%+/, ""),
+      });
+    }
+  }
+
+  for (const child of node.children) {
+    collectForBlocks(child, forBlocks);
+  }
 }

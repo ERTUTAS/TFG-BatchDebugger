@@ -6,6 +6,8 @@ import {
   TRACE_LINE,
   VARS_START,
   VARS_END,
+  FOR_VAR,
+  FOR_END,
 } from "./batchInstrumenter";
 import * as fs from "fs";
 
@@ -273,6 +275,12 @@ export class BatchRuntime extends EventEmitter {
         case VARS_END:
           this.handleVarsEnd();
           break;
+        case FOR_VAR:
+          this.handleForVariable(trimmed);
+          break;
+        case FOR_END:
+          this.handleForEnd(trimmed);
+          break;
         default:
           this.handleDefaultOutput(line);
       }
@@ -404,9 +412,44 @@ export class BatchRuntime extends EventEmitter {
     }
   }
 
-  /*
-	Eliminamos el archivo temporal instrumentado si existe. Esto se llama cuando el proceso de depuración termina o se cierra.
-	*/
+  /**
+   * Procesa una marca de una variable de iteración FOR,
+   * extrae su nombre y valor y la añade o actualiza en el mapa de variables locales.
+   * @param line Línea que contiene la marca y el valor de la variable FOR
+   */
+  private handleForVariable(line: string): void {
+    const payload = line.substring(`${FOR_VAR}:`.length);
+    const separator = payload.indexOf("=");
+
+    if (separator <= 0) {
+      return;
+    }
+
+    const name = payload.substring(0, separator).trim();
+    const value = payload.substring(separator + 1);
+
+    // Usamos una clave interna distinta para no sobrescribir
+    // una variable de entorno que tenga el mismo nombre.
+    this.variables.set(
+      `__for__${name.toLowerCase()}`,
+      new RuntimeVariable(name, value),
+    );
+  }
+  
+  /**
+   * Procesa la marca que indica el final de un bloque FOR y elimina
+   * su variable del mapa de variables locales.
+   * @param line Línea que contiene la marca de finalización del FOR
+   */
+  private handleForEnd(line: string): void {
+    const name = line.substring(`${FOR_END}:`.length).trim();
+
+    this.variables.delete(`__for__${name.toLowerCase()}`);
+  }
+
+  /**
+   * Eliminamos el archivo temporal instrumentado si existe. Esto se llama cuando el proceso de depuración termina o se cierra.
+   */
   private cleanupTempFile() {
     if (this.instrumentedPath && fs.existsSync(this.instrumentedPath)) {
       try {

@@ -20,6 +20,8 @@ export const VARS_START: string = "__VARS_START__";
 export const VARS_END: string = "__VARS_END__";
 export const FOR_VAR: string = "__FOR_VAR__";
 export const FOR_END: string = "__FOR_END__";
+export const CALL_START: string = "__CALL_START__";
+export const CALL_END: string = "__CALL_END__";
 
 /*
 Evita que TypeScript convierta import() en require()
@@ -53,8 +55,10 @@ export async function instrumentBatch(path: string): Promise<string> {
   // Conjuntos para almacenar las lineas a instrumentar y los nombres de variables
   const linesToInstrument = new Set<number>();
   const batchVariableNames = new Set<string>();
+  const callTargets: { line: number; target: string }[] = [];
 
-  visitAst(tree.rootNode, linesToInstrument, batchVariableNames);
+  visitAst(tree.rootNode, linesToInstrument, batchVariableNames, callTargets);
+  console.log("CALL TARGETS:", callTargets);
 
   const forBlocks: {
     startRow: number;
@@ -81,7 +85,21 @@ export async function instrumentBatch(path: string): Promise<string> {
       out.push("@pause >nul");
     }
 
+    // Marcar punto de inicio de call
+    for (const call of callTargets) {
+      if (call.line === i + 1) {
+        out.push(`@echo ${CALL_START}:${call.line}`);
+      }
+    }
+
     out.push(lines[i]);
+
+    // Marcar punto de retorno de call
+    for (const call of callTargets) {
+      if (call.line === i + 1) {
+        out.push(`@echo ${CALL_END}:${call.line}`);
+      }
+    }
 
     // Capturar la variable al comienzo de cada iteración.
     for (const block of forBlocks) {
@@ -121,17 +139,26 @@ function visitAst(
   node: Parser.SyntaxNode,
   linesToInstrument: Set<number>,
   batchVariableNames: Set<string>,
+  callTargets: { line: number; target: string }[],
 ): void {
   if (!node.isMissing) {
     if (INSTRUMENTABLE_NODES.has(node.type)) {
       linesToInstrument.add(node.startPosition.row);
     }
-
+    if (node.type === "call_stmt") {
+      const target = getCallTarget(node);
+      if (target) {
+        callTargets.push({
+          line: node.startPosition.row + 1,
+          target,
+        });
+      }
+    }
     extractVariables(node, batchVariableNames);
   }
 
   for (const child of node.children) {
-    visitAst(child, linesToInstrument, batchVariableNames);
+    visitAst(child, linesToInstrument, batchVariableNames, callTargets);
   }
 }
 
@@ -213,4 +240,15 @@ function collectForBlocks(
   for (const child of node.children) {
     collectForBlocks(child, forBlocks);
   }
+}
+
+/**
+ * Extrae el destino de una instrucción CALL a partir del texto del nodo del AST.
+ *
+ * @param node Nodo CALL del AST del que se extraerá el destino
+ * @returns Destino de la llamada o undefined si no se encuentra
+ */
+function getCallTarget(node: Parser.SyntaxNode): string | undefined {
+  const match = node.text.trim().match(/^call\s+(?:"([^"]+)"|(\S+))/i);
+  return match?.[1] ?? match?.[2];
 }

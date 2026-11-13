@@ -8,6 +8,8 @@ import {
   VARS_END,
   FOR_VAR,
   FOR_END,
+  CALL_START,
+  CALL_END,
 } from "./batchInstrumenter";
 import * as fs from "fs";
 
@@ -161,6 +163,13 @@ export class BatchRuntime extends EventEmitter {
   private isCollectingVariables = false;
   private stdoutBuffer = "";
 
+  // Almacena las líneas de retorno de las subrutinas CALL activas.
+  private callStack: IRuntimeStackFrame[] = [];
+  // Profundidad de la pila a la que debe regresar Step Out.
+  private stepOutTargetDepth: number | undefined;
+  // Profundidad de la pila en la que se inició Step Over.
+  private stepOverTargetDepth: number | undefined;
+
   // Cola de salida para procesar asíncronamente las líneas
   private outputQueue: string[] = [];
   private isPaused = false;
@@ -184,6 +193,10 @@ export class BatchRuntime extends EventEmitter {
 
     this.stopOnEntryRequested = stopOnEntry;
     this.isStepping = false;
+    
+    this.callStack.length = 0;
+    this.stepOutTargetDepth = undefined;
+    this.stepOverTargetDepth = undefined;
 
     // Lanzamos el cmd.exe y que ejecute el archivo instrumentado
     this.instrumentedPath = await instrumentBatch(program);
@@ -281,6 +294,12 @@ export class BatchRuntime extends EventEmitter {
         case FOR_END:
           this.handleForEnd(trimmed);
           break;
+        case CALL_START:
+          this.handleCallStart(trimmed);
+          break;
+        case CALL_END:
+          this.handleCallEnd();
+          break;
         default:
           this.handleDefaultOutput(line);
       }
@@ -333,8 +352,15 @@ export class BatchRuntime extends EventEmitter {
       if (bps && bps.some((bp) => bp.line === this.currentLine)) {
         stopReason = "breakpoint";
       } else if (this.isStepping) {
-        this.isStepping = false;
-        stopReason = "step";
+        // En Step Over no nos detenemos dentro de una subrutina
+        if (
+          this.stepOverTargetDepth === undefined ||
+          this.callStack.length <= this.stepOverTargetDepth
+        ) {
+          this.isStepping = false;
+          this.stepOverTargetDepth = undefined;
+          stopReason = "step";
+        }
       }
     }
 
@@ -432,10 +458,10 @@ export class BatchRuntime extends EventEmitter {
     // una variable de entorno que tenga el mismo nombre.
     this.variables.set(
       `__for__${name.toLowerCase()}`,
-      new RuntimeVariable(name, value),
+      new RuntimeVariable(name, value), //`%%${name}`
     );
   }
-  
+
   /**
    * Procesa la marca que indica el final de un bloque FOR y elimina
    * su variable del mapa de variables locales.
@@ -445,6 +471,47 @@ export class BatchRuntime extends EventEmitter {
     const name = line.substring(`${FOR_END}:`.length).trim();
 
     this.variables.delete(`__for__${name.toLowerCase()}`);
+  }
+
+  /**
+   * Procesa la marca de inicio de una llamada CALL, extrae el número de línea
+   * y lo añade a la pila de llamadas.
+   * @param line Línea que contiene la marca de inicio de CALL.
+   */
+  private handleCallStart(line: string): void {
+    const callLine = parseInt(line.substring(`${CALL_START}:`.length), 10);
+
+    if (!isNaN(callLine)) {
+      const frame: IRuntimeStackFrame = {
+        index: this.callStack.length + 1,
+        name: `CALL línea ${callLine}`,
+        file: this._sourceFile,
+        line: callLine - 1,
+        column: 0,
+      };
+
+      this.callStack.push(frame);
+    }
+  }
+
+  /**
+   * Procesa la marca de finalización de una llamada CALL,
+   * elimina la llamada de la pila
+   */
+  private handleCallEnd(): void {
+    if (this.callStack.length > 0) {
+      this.callStack.pop();
+    }
+
+    // Comprobar si hemos salido del nivel de llamada
+    // desde el que se solicitó Step Out.
+    if (
+      this.stepOutTargetDepth !== undefined &&
+      this.callStack.length < this.stepOutTargetDepth
+    ) {
+      this.stepOutTargetDepth = undefined;
+      this.isStepping = true;
+    }
   }
 
   /**
@@ -466,6 +533,8 @@ export class BatchRuntime extends EventEmitter {
    */
   public continue() {
     this.isStepping = false;
+    this.stepOverTargetDepth = undefined;
+    this.stepOutTargetDepth = undefined;
     if (this.isPaused && this.cmdProcess?.stdin?.writable) {
       this.isPaused = false;
       this.cmdProcess.stdin.write("\r");
@@ -474,10 +543,12 @@ export class BatchRuntime extends EventEmitter {
   }
 
   /**
-   * Avanzar hasta la siguiente línea no vacía.
+   * Avanzar hasta la siguiente línea no vacía sin entrar en subrutinas.
    */
-  public step() {
+  public stepOver() {
     this.isStepping = true;
+    this.stepOverTargetDepth = this.callStack.length;
+    this.stepOutTargetDepth = undefined;
 
     if (this.isPaused && this.cmdProcess?.stdin?.writable) {
       this.isPaused = false;
@@ -491,34 +562,65 @@ export class BatchRuntime extends EventEmitter {
    * Avanzar dentro de una llamada a call.
    */
   public stepIn(targetId: number | undefined) {
-    this.step();
+    this.isStepping = true;
+    this.stepOverTargetDepth = undefined;
+    this.stepOutTargetDepth = undefined;
+
+    if (targetId !== undefined) {
+      console.log(`[RUNTIME] Step In solicitado con targetId: ${targetId}`);
+    }
+
+    if (this.isPaused && this.cmdProcess?.stdin?.writable) {
+      this.isPaused = false;
+      this.cmdProcess.stdin.write("\r");
+    }
+
+    this.processQueue();
   }
 
   /*
    * Avanzar fuera de una llamada a call.
    */
   public stepOut() {
-    this.step();
+    if (this.callStack.length === 0) {
+      this.stepOver();
+    } else {
+      this.isStepping = false;
+      this.stepOverTargetDepth = undefined;
+      this.stepOutTargetDepth = this.callStack.length;
+
+      if (this.isPaused && this.cmdProcess?.stdin?.writable) {
+        this.isPaused = false;
+        this.cmdProcess.stdin.write("\r");
+      }
+
+      this.processQueue();
+    }
   }
 
+  /**
+   * Devuelve los posibles destinos de entrada correspondientes a
+   * las instrucciones de la línea actual.
+   * @param frameId Identificador del marco de pila seleccionado.
+   * @returns Lista de posibles destinos de entrada.
+   */
   public getStepInTargets(frameId: number): IRuntimeStepInTargets[] {
     const line = this.getLine();
-    const words = this.getWords(this.currentLine, line);
+    // Buscamos si la línea actual contiene un comando CALL
+    const match = line.match(/^\s*call\s+(?:"([^"]+)"|(\S+))/i);
 
-    // No devolver nada si frameId está fuera de rango.
-    if (frameId < 0 || frameId >= words.length) {
-      return [];
+    if (match) {
+      const targetScript = match[1] ?? match[2];
+      return [
+        {
+          id: 1,
+          label: `Entrar en ${targetScript}`,
+        },
+      ];
     }
 
-    const { name, index } = words[frameId];
-
-    // Convertir cada carácter del marco en un posible destino para "entrar".
-    return name.split("").map((c, ix) => {
-      return {
-        id: index + ix,
-        label: `target: ${c}`,
-      };
-    });
+    // Fallback por defecto si no es un call
+    return [];
   }
 
   /*
@@ -537,19 +639,32 @@ export class BatchRuntime extends EventEmitter {
    * Devuelve un 'stacktrace' en el que cada 'stackframe' es una  línea.
    */
   public stack(startFrame: number, endFrame: number): IRuntimeStack {
-    const frames: IRuntimeStackFrame[] = [
-      {
-        index: 0,
-        name: `Línea ${this.currentLine + 1}`,
-        file: this._sourceFile,
-        line: this.currentLine,
-        column: 0,
-      },
-    ];
+    const frames: IRuntimeStackFrame[] = [];
+
+    frames.push({
+      index: 0,
+      name: `Línea ${this.currentLine + 1}`,
+      file: this._sourceFile,
+      line: this.currentLine,
+      column: 0,
+    });
+
+    for (let i = this.callStack.length - 1; i >= 0; i--) {
+      const frame = this.callStack[i];
+
+      frames.push({
+        index: frames.length,
+        name: frame.name,
+        file: frame.file,
+        line: frame.line,
+        column: frame.column,
+        instruction: frame.instruction,
+      });
+    }
 
     return {
-      frames: frames,
-      count: 1,
+      frames,
+      count: frames.length,
     };
   }
 

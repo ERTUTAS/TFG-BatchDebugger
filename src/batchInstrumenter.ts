@@ -177,9 +177,20 @@ function extractVariables(
     return;
   }
 
+  const line = node.text;
   for (const child of node.children) {
     if (child.type === "variable_name") {
-      const variableName = child.text.trim();
+      let variableName;
+      if (child.previousSibling && child.previousSibling.type === '"') {
+        // Los set que van entre comillas si que guardan los espacios al final del
+        // nombre de variable antes del igual en el campo text
+        variableName = child.text;
+      } else {
+        // En el caso contrario cogemos en que momento empieza el igual para coger
+        // esos espacios que pueda haber en el nombre de variable
+        const equalColumnStart = child.nextSibling?.startPosition.column;
+        variableName = line.slice(child.startPosition.column, equalColumnStart);
+      }
 
       if (variableName.length > 0) {
         batchVariableNames.add(variableName);

@@ -270,11 +270,11 @@ export class BatchRuntime extends EventEmitter {
 
       switch (prefix) {
         case DEBUG_VAR:
-          this.handleDebugVariable(trimmed);
+          this.handleDebugVariable(line);
           break;
         case TRACE_LINE:
           // Si tenemos que detener la ejecución, salimos de processQueue
-          const shouldPause = this.handleTraceLine(trimmed);
+          const shouldPause = this.handleTraceLine(line);
           if (shouldPause) {
             return;
           }
@@ -289,10 +289,10 @@ export class BatchRuntime extends EventEmitter {
           this.handleVarsEnd();
           break;
         case FOR_VAR:
-          this.handleForVariable(trimmed);
+          this.handleForVariable(line);
           break;
         case FOR_END:
-          this.handleForEnd(trimmed);
+          this.handleForEnd(line);
           break;
         case CALL_START:
           this.handleCallStart(trimmed);
@@ -318,7 +318,7 @@ export class BatchRuntime extends EventEmitter {
    * @param line Linea de salida que contiene la variable de depuración.
    */
   private handleDebugVariable(line: string): void {
-    const variableName = line.substring(`${DEBUG_VAR}:`.length).trim();
+    const variableName = line.substring(`${DEBUG_VAR}:`.length);
 
     if (variableName.length > 0) {
       this.batchVariableNames.add(variableName.toLowerCase());

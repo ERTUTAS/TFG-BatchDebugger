@@ -8,6 +8,8 @@ import {
   VARS_END,
   FOR_VAR,
   FOR_END,
+  INPUT_LINE_START,
+  INPUT_LINE_END,
   CALL_START,
   CALL_END,
 } from "./batchInstrumenter";
@@ -162,6 +164,7 @@ export class BatchRuntime extends EventEmitter {
   private stopOnEntryRequested = false;
   private isCollectingVariables = false;
   private stdoutBuffer = "";
+  private isWaitingForInput = false;
 
   // Almacena las líneas de retorno de las subrutinas CALL activas.
   private callStack: IRuntimeStackFrame[] = [];
@@ -193,7 +196,7 @@ export class BatchRuntime extends EventEmitter {
 
     this.stopOnEntryRequested = stopOnEntry;
     this.isStepping = false;
-    
+
     this.callStack.length = 0;
     this.stepOutTargetDepth = undefined;
     this.stepOverTargetDepth = undefined;
@@ -245,13 +248,26 @@ export class BatchRuntime extends EventEmitter {
   private handleStdout(data: Buffer | string) {
     this.stdoutBuffer += data.toString();
     const lines = this.stdoutBuffer.split(/\r?\n/);
-    this.stdoutBuffer = lines.pop() ?? "";
+    this.stdoutBuffer = (lines.length > 1 ? lines.pop() : undefined) ?? "";
 
     for (const line of lines) {
       this.outputQueue.push(line);
     }
     // Procesar la cola si el depurador no está pausado
     this.processQueue();
+  }
+
+  /*
+   Manejar la entrada del usuario.
+   */
+  public handleInput(input: string) {
+    if (this.cmdProcess?.stdin?.writable && this.isWaitingForInput) {
+      this.cmdProcess.stdin.write(input + "\r\n");
+    }
+  }
+
+  public get isWaitingForUserInput() {
+    return this.isWaitingForInput;
   }
 
   /*
@@ -299,6 +315,13 @@ export class BatchRuntime extends EventEmitter {
           break;
         case CALL_END:
           this.handleCallEnd();
+          break;
+        case INPUT_LINE_START:
+          this.isWaitingForInput = true;
+          this.sendEvent("inputRequest");
+          break;
+        case INPUT_LINE_END:
+          this.isWaitingForInput = false;
           break;
         default:
           this.handleDefaultOutput(line);

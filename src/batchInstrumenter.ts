@@ -14,12 +14,19 @@ const INSTRUMENTABLE_NODES = new Set([
   "cmd",
 ]);
 
+const INPUT_COMMANDS_NAMES = new Set([
+  "pause",
+  "choice",
+]);
+
 export const DEBUG_VAR: string = "__BATCH_DEBUG_VAR__";
 export const TRACE_LINE: string = "__TRACE_LINE__";
 export const VARS_START: string = "__VARS_START__";
 export const VARS_END: string = "__VARS_END__";
 export const FOR_VAR: string = "__FOR_VAR__";
 export const FOR_END: string = "__FOR_END__";
+export const INPUT_LINE_START: string = "__INPUT_LINE_START__";
+export const INPUT_LINE_END: string = "__INPUT_LINE_END__";
 export const CALL_START: string = "__CALL_START__";
 export const CALL_END: string = "__CALL_END__";
 
@@ -52,12 +59,13 @@ export async function instrumentBatch(path: string): Promise<string> {
   // Muestra arbol en consola para comprobacion
   console.log(tree.rootNode.toString());
 
-  // Conjuntos para almacenar las lineas a instrumentar y los nombres de variables
+  // Conjuntos para almacenar las lineas a instrumentar, lineas de entrada y los nombres de variables
   const linesToInstrument = new Set<number>();
+  const inputLines = new Set<number>();
   const batchVariableNames = new Set<string>();
   const callTargets: { line: number; target: string }[] = [];
 
-  visitAst(tree.rootNode, linesToInstrument, batchVariableNames, callTargets);
+  visitAst(tree.rootNode, linesToInstrument, inputLines, batchVariableNames, callTargets);
   console.log("CALL TARGETS:", callTargets);
 
   const forBlocks: {
@@ -85,6 +93,12 @@ export async function instrumentBatch(path: string): Promise<string> {
       out.push("@pause >nul");
     }
 
+    // Si se espera una entrada de usuario hacemos echo para indicar el numero de linea
+    // y asi en runtime se abre un pipe para pasar la entrada de usuario al proceso CMD
+    if(inputLines.has(i)) {
+      out.push(`@echo ${INPUT_LINE_START}`);
+    }
+
     // Marcar punto de inicio de call
     for (const call of callTargets) {
       if (call.line === i + 1) {
@@ -93,6 +107,10 @@ export async function instrumentBatch(path: string): Promise<string> {
     }
 
     out.push(lines[i]);
+
+    if(inputLines.has(i)) {
+      out.push(`@echo ${INPUT_LINE_END}`);
+    }
 
     // Marcar punto de retorno de call
     for (const call of callTargets) {
@@ -133,17 +151,23 @@ export async function instrumentBatch(path: string): Promise<string> {
  *
  * @param node Nodo del AST
  * @param linesToInstrument Conjunto de líneas a instrumentar
+ * @param inputLines Conjunto de líneas que contienen comandos de entrada
  * @param batchVariableNames Conjunto de nombres de variables
  */
 function visitAst(
   node: Parser.SyntaxNode,
   linesToInstrument: Set<number>,
+  inputLines: Set<number>,
   batchVariableNames: Set<string>,
   callTargets: { line: number; target: string }[],
 ): void {
   if (!node.isMissing) {
     if (INSTRUMENTABLE_NODES.has(node.type)) {
       linesToInstrument.add(node.startPosition.row);
+    }
+
+    if (isInputCommand(node)) {
+      inputLines.add(node.startPosition.row);
     }
     if (node.type === "call_stmt") {
       const target = getCallTarget(node);
@@ -158,7 +182,7 @@ function visitAst(
   }
 
   for (const child of node.children) {
-    visitAst(child, linesToInstrument, batchVariableNames, callTargets);
+    visitAst(child, linesToInstrument, inputLines, batchVariableNames, callTargets);
   }
 }
 
@@ -204,6 +228,15 @@ function extractVariables(
           if (variableName.length > 0) {
             batchVariableNames.add(variableName);
           }
+        }
+      }
+    } else if (child.type === "prompt_assignment") {
+      for (const promptChild of child.children) {
+        if (promptChild && promptChild.type === "variable_name") {
+          const equalColumnStart = promptChild.nextSibling?.startPosition.column;
+          const variableName = line.slice(promptChild.startPosition.column, equalColumnStart);
+          batchVariableNames.add(variableName);
+          break;
         }
       }
     }
@@ -262,4 +295,13 @@ function collectForBlocks(
 function getCallTarget(node: Parser.SyntaxNode): string | undefined {
   const match = node.text.trim().match(/^call\s+(?:"([^"]+)"|(\S+))/i);
   return match?.[1] ?? match?.[2];
+}
+
+function isInputCommand(node: Parser.SyntaxNode): boolean {
+  // El primer hijo del tipo cmd es el nodo de nombre del comando
+  // En caso de que no sea un cmd, puede ser un set con /p
+  return (node.type === "cmd" &&
+    node.firstChild !== null &&
+    INPUT_COMMANDS_NAMES.has(node.firstChild.text))
+    || (node.type === "variable_assignment" && node.children[1].type === "prompt_assignment");
 }

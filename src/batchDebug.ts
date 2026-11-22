@@ -140,6 +140,9 @@ export class BatchDebugSession extends LoggingDebugSession {
         } as DebugProtocol.Breakpoint),
       );
     });
+    this._runtime.on("inputRequest", () => {
+      this.sendEvent(new OutputEvent("Waiting input:\n", "console"));
+    });
     this._runtime.on("output", (type, text, filePath, line, column) => {
       let category: string;
       switch (type) {
@@ -668,6 +671,20 @@ export class BatchDebugSession extends LoggingDebugSession {
 
     switch (args.context) {
       case "repl":
+
+        // Para cuando se espera el input del usuario
+        if(this._runtime.isWaitingForUserInput) {
+          this._runtime.handleInput(args.expression);
+          response.body = {
+            result: "",
+            variablesReference: 0,
+          };
+
+          this.sendResponse(response);
+          return;
+        }
+
+
         // handle some REPL commands:
         // 'evaluate' supports to create and delete breakpoints from the 'repl':
         const matches = /new +([0-9]+)/.exec(args.expression);

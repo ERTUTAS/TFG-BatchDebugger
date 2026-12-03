@@ -29,6 +29,7 @@ export const INPUT_LINE_START: string = "__INPUT_LINE_START__";
 export const INPUT_LINE_END: string = "__INPUT_LINE_END__";
 export const CALL_START: string = "__CALL_START__";
 export const CALL_END: string = "__CALL_END__";
+export type inputKind = "set" | "choice" | "pause";
 
 /*
 Evita que TypeScript convierta import() en require()
@@ -61,12 +62,11 @@ export async function instrumentBatch(path: string): Promise<string> {
 
   // Conjuntos para almacenar las lineas a instrumentar, lineas de entrada y los nombres de variables
   const linesToInstrument = new Set<number>();
-  const inputLines = new Set<number>();
+  const inputLines = new Map<number, inputKind>();
   const batchVariableNames = new Set<string>();
   const callTargets: { line: number; target: string }[] = [];
 
   visitAst(tree.rootNode, linesToInstrument, inputLines, batchVariableNames, callTargets);
-  console.log("CALL TARGETS:", callTargets);
 
   const forBlocks: {
     startRow: number;
@@ -96,7 +96,8 @@ export async function instrumentBatch(path: string): Promise<string> {
     // Si se espera una entrada de usuario hacemos echo para indicar el numero de linea
     // y asi en runtime se abre un pipe para pasar la entrada de usuario al proceso CMD
     if(inputLines.has(i)) {
-      out.push(`@echo ${INPUT_LINE_START}`);
+      const kind: inputKind = inputLines.get(i)!;
+      out.push(`@echo ${INPUT_LINE_START}:${kind}`);
     }
 
     // Marcar punto de inicio de call
@@ -109,6 +110,7 @@ export async function instrumentBatch(path: string): Promise<string> {
     out.push(lines[i]);
 
     if(inputLines.has(i)) {
+      out.push("@echo.");
       out.push(`@echo ${INPUT_LINE_END}`);
     }
 
@@ -157,7 +159,7 @@ export async function instrumentBatch(path: string): Promise<string> {
 function visitAst(
   node: Parser.SyntaxNode,
   linesToInstrument: Set<number>,
-  inputLines: Set<number>,
+  inputLines: Map<number, inputKind>,
   batchVariableNames: Set<string>,
   callTargets: { line: number; target: string }[],
 ): void {
@@ -167,7 +169,8 @@ function visitAst(
     }
 
     if (isInputCommand(node)) {
-      inputLines.add(node.startPosition.row);
+      const kind: inputKind = node.firstChild?.text as inputKind;
+      inputLines.set(node.startPosition.row, kind);
     }
     if (node.type === "call_stmt") {
       const target = getCallTarget(node);

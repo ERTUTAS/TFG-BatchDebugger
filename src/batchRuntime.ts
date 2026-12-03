@@ -12,6 +12,7 @@ import {
   INPUT_LINE_END,
   CALL_START,
   CALL_END,
+  inputKind,
 } from "./batchInstrumenter";
 import * as fs from "fs";
 
@@ -165,6 +166,7 @@ export class BatchRuntime extends EventEmitter {
   private isCollectingVariables = false;
   private stdoutBuffer = "";
   private isWaitingForInput = false;
+  private inputKind: inputKind | null = null;
 
   // Almacena las líneas de retorno de las subrutinas CALL activas.
   private callStack: IRuntimeStackFrame[] = [];
@@ -262,7 +264,11 @@ export class BatchRuntime extends EventEmitter {
    */
   public handleInput(input: string) {
     if (this.cmdProcess?.stdin?.writable && this.isWaitingForInput) {
-      this.cmdProcess.stdin.write(input + "\r\n");
+      if (this.inputKind === "pause") {
+        input = ""; // Eliminar la basura
+      }
+
+      this.cmdProcess.stdin.write(input + (this.inputKind === "choice" ? "" : "\n"));
     }
   }
 
@@ -311,17 +317,19 @@ export class BatchRuntime extends EventEmitter {
           this.handleForEnd(line);
           break;
         case CALL_START:
-          this.handleCallStart(trimmed);
+          this.handleCallStart(line);
           break;
         case CALL_END:
           this.handleCallEnd();
           break;
         case INPUT_LINE_START:
           this.isWaitingForInput = true;
+          this.inputKind = line.split(":")[1] as inputKind;
           this.sendEvent("inputRequest");
           break;
         case INPUT_LINE_END:
           this.isWaitingForInput = false;
+          this.inputKind = null;
           break;
         default:
           this.handleDefaultOutput(line);

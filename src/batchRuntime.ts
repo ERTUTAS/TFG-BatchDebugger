@@ -42,6 +42,7 @@ interface IRuntimeStackFrame {
   file: string;
   line: number;
   column?: number;
+  endColumn?: number;
   instruction?: number;
 }
 
@@ -140,7 +141,22 @@ export class BatchRuntime extends EventEmitter {
     this._currentLine = x;
     this.instruction = this.starts[x];
   }
-  //private currentColumn: number | undefined;
+
+  private _currentColumn: number | undefined;
+  private get currentColumn() {
+    return this._currentColumn;
+  }
+  private set currentColumn(x) {
+    this._currentColumn = x;
+  }
+
+  private _currentColumnEnd: number | undefined;
+  private get currentColumnEnd() {
+    return this._currentColumnEnd;
+  }
+  private set currentColumnEnd(x) {
+    this._currentColumnEnd = x;
+  }
 
   // Esta es la siguiente instrucción que se 'ejecutará'.
   public instruction = 0;
@@ -379,20 +395,30 @@ export class BatchRuntime extends EventEmitter {
    */
   private handleTraceLine(line: string, pipeTrace: boolean = false): boolean {
     let lineNum;
+    let columnNum: number | undefined;
+    let columnNumEnd: number | undefined;
     if(!pipeTrace) {
       lineNum = parseInt(line.substring(`${TRACE_LINE}:`.length), 10);
     }
     else {
-      lineNum = parseInt(line.substring(`${PIPE_TRACE_LINE}:`.length), 10);
+      const parts = line.split(":");
+      lineNum = parseInt(parts[1], 10);
+      columnNum = parseInt(parts[2], 10);
+      columnNumEnd = parseInt(parts[3], 10);
     }
 
     let stopReason: "entry" | "breakpoint" | "step" | undefined;
 
-    if (isNaN(lineNum)) {
+    if (isNaN(lineNum)
+      || (columnNum !== undefined && isNaN(columnNum))
+      || (columnNumEnd !== undefined && isNaN(columnNumEnd))
+    ) {
       return false;
     }
 
     this.currentLine = Math.max(0, lineNum - 1);
+    this.currentColumn = columnNum !== undefined ? Math.max(0, columnNum) : undefined;
+    this.currentColumnEnd = columnNumEnd !== undefined ? Math.max(0, columnNumEnd) : undefined;
 
     if (this.stopOnEntryRequested) {
       this.stopOnEntryRequested = false;
@@ -403,11 +429,11 @@ export class BatchRuntime extends EventEmitter {
       // Comprobar si hay un breakpoint en la línea actual o si estamos en modo paso a paso
       if (bps && bps.some((bp) => bp.line === this.currentLine)) {
         stopReason = "breakpoint";
-      } else if (this.isStepping && !pipeTrace) {
+      } else if (this.isStepping) {
         // En Step Over no nos detenemos dentro de una subrutina
         if (
           this.stepOverTargetDepth === undefined ||
-          this.callStack.length <= this.stepOverTargetDepth
+          (this.callStack.length <= this.stepOverTargetDepth && !pipeTrace)
         ) {
           this.isStepping = false;
           this.stepOverTargetDepth = undefined;
@@ -698,7 +724,8 @@ export class BatchRuntime extends EventEmitter {
       name: `Línea ${this.currentLine + 1}`,
       file: this._sourceFile,
       line: this.currentLine,
-      column: 0,
+      column: this.currentColumn,
+      endColumn: this.currentColumnEnd,
     });
 
     for (let i = this.callStack.length - 1; i >= 0; i--) {
@@ -710,6 +737,7 @@ export class BatchRuntime extends EventEmitter {
         file: frame.file,
         line: frame.line,
         column: frame.column,
+        endColumn: frame.endColumn,
         instruction: frame.instruction,
       });
     }

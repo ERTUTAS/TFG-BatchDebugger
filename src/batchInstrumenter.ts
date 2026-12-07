@@ -9,6 +9,7 @@ const INSTRUMENTABLE_NODES = new Set([
   "call_stmt",
   "goto_stmt",
   "exit_stmt",
+  "pipe_stmt",
   "setlocal_stmt",
   "endlocal_stmt",
   "cmd",
@@ -19,8 +20,13 @@ const INPUT_COMMANDS_NAMES = new Set([
   "choice",
 ]);
 
+const PIPE_TMP_FILE = (num: number) => `%TEMP%\\pipe_${num}.tmp`;
+
 export const DEBUG_VAR: string = "__BATCH_DEBUG_VAR__";
 export const TRACE_LINE: string = "__TRACE_LINE__";
+export const PIPE_TRACE_LINE: string = "__PIPE_TRACE_LINE__";
+export const PIPE_OUT_START: string = "__PIPE_OUT_START__";
+export const PIPE_OUT_END: string = "__PIPE_OUT_END__";
 export const VARS_START: string = "__VARS_START__";
 export const VARS_END: string = "__VARS_END__";
 export const FOR_VAR: string = "__FOR_VAR__";
@@ -63,10 +69,11 @@ export async function instrumentBatch(path: string): Promise<string> {
   // Conjuntos para almacenar las lineas a instrumentar, lineas de entrada y los nombres de variables
   const linesToInstrument = new Set<number>();
   const inputLines = new Map<number, inputKind>();
+  const pipeLines = new Map<number, [string, number, number][]>();
   const batchVariableNames = new Set<string>();
   const callTargets: { line: number; target: string }[] = [];
 
-  visitAst(tree.rootNode, linesToInstrument, inputLines, batchVariableNames, callTargets);
+  visitAst(tree.rootNode, linesToInstrument, inputLines, pipeLines, batchVariableNames, callTargets);
 
   const forBlocks: {
     startRow: number;
@@ -77,6 +84,7 @@ export async function instrumentBatch(path: string): Promise<string> {
   collectForBlocks(tree.rootNode, forBlocks);
 
   const out: string[] = [];
+  let pipeTmpCont = 0;
 
   // Hace un echo de todas las variables detectadas en el script completo al inicio
   if (batchVariableNames.size > 0) {
@@ -107,7 +115,13 @@ export async function instrumentBatch(path: string): Promise<string> {
       }
     }
 
-    out.push(lines[i]);
+    // Se comprueba si la linea actual es un pipe, para en caso de serlo, instrumetarla
+    // en varias lineas o si no sacar la linea tal cual al output
+    if(!pipeLines.has(i)) {
+      out.push(lines[i]);
+    } else {
+      pipeTmpCont = instrumentPipe(i, pipeLines.get(i)!, pipeTmpCont, out);
+    }
 
     if(inputLines.has(i)) {
       out.push("@echo.");
@@ -160,6 +174,7 @@ function visitAst(
   node: Parser.SyntaxNode,
   linesToInstrument: Set<number>,
   inputLines: Map<number, inputKind>,
+  pipeLines: Map<number, [string, number, number][]>,
   batchVariableNames: Set<string>,
   callTargets: { line: number; target: string }[],
 ): void {
@@ -172,6 +187,12 @@ function visitAst(
       const kind: inputKind = node.firstChild?.text as inputKind;
       inputLines.set(node.startPosition.row, kind);
     }
+
+    if (node.type === "pipe_stmt") {
+      const commands = node.children.filter((child) => child.type === "cmd");
+      pipeLines.set(node.startPosition.row, commands.map((cmd) => [cmd.text, cmd.startPosition.column, cmd.endPosition.column]));
+    }
+
     if (node.type === "call_stmt") {
       const target = getCallTarget(node);
       if (target) {
@@ -185,7 +206,7 @@ function visitAst(
   }
 
   for (const child of node.children) {
-    visitAst(child, linesToInstrument, inputLines, batchVariableNames, callTargets);
+    visitAst(child, linesToInstrument, inputLines, pipeLines, batchVariableNames, callTargets);
   }
 }
 
@@ -287,6 +308,39 @@ function collectForBlocks(
   for (const child of node.children) {
     collectForBlocks(child, forBlocks);
   }
+}
+
+/**
+ * Instrumenta un pipe en comandos independientes para que cada comando se ejecute
+ * por separado y se pueda depurar. Devuelve el nuevo contador de archivos temporales
+ * para pipes.
+ *
+ * @param nLine Numero de linea
+ * @param commands Los comandos que componen el pipe
+ * @param pipeTmpCont Numero de archivos temporales para pipe actuales
+ * @param out La salida instrumenteBatch
+ */
+function instrumentPipe(
+  nLine: number,
+  commands: [string, number, number][],
+  pipeTmpCont: number,
+  out: string[],
+): number {
+  for (const [i, [cmd, startCol, endCol]] of commands.entries()) {
+    out.push(`@echo ${PIPE_TRACE_LINE}:${nLine + 1}:${startCol}:${endCol}`);
+    out.push("@pause >nul");
+    if (i === 0) {
+      out.push(`${cmd} > "${PIPE_TMP_FILE(pipeTmpCont)}"`);
+    } else {
+      out.push(`@type "${PIPE_TMP_FILE(pipeTmpCont - 1)}" | ${cmd} > "${PIPE_TMP_FILE(pipeTmpCont)}"`);
+    }
+    out.push(`@echo ${PIPE_OUT_START}`);
+    out.push(`@type "${PIPE_TMP_FILE(pipeTmpCont)}"`);
+    out.push(`@echo ${PIPE_OUT_END}`);
+    pipeTmpCont++;
+  }
+
+  return pipeTmpCont;
 }
 
 /**

@@ -4,6 +4,9 @@ import {
   instrumentBatch,
   DEBUG_VAR,
   TRACE_LINE,
+  PIPE_TRACE_LINE,
+  PIPE_OUT_START,
+  PIPE_OUT_END,
   VARS_START,
   VARS_END,
   FOR_VAR,
@@ -285,6 +288,7 @@ export class BatchRuntime extends EventEmitter {
     }
 
     while (this.outputQueue.length > 0) {
+      let shouldPause;
       const line = this.outputQueue.shift()!;
       const trimmed = line.trim();
 
@@ -296,10 +300,21 @@ export class BatchRuntime extends EventEmitter {
           break;
         case TRACE_LINE:
           // Si tenemos que detener la ejecución, salimos de processQueue
-          const shouldPause = this.handleTraceLine(line);
+          shouldPause = this.handleTraceLine(line);
           if (shouldPause) {
             return;
           }
+          break;
+        case PIPE_TRACE_LINE:
+          // Si tenemos que detener la ejecución, salimos de processQueue
+          shouldPause = this.handleTraceLine(line, true);
+          if (shouldPause) {
+            return;
+          }
+          break;
+        case PIPE_OUT_START:
+          break;
+        case PIPE_OUT_END:
           break;
         case VARS_START:
           // Empieza la muestra de variables, activamos el flag para que las
@@ -362,8 +377,14 @@ export class BatchRuntime extends EventEmitter {
    * @param line Linea de salida que contiene el número de línea real del script batch.
    * @returns True si la ejecución se detuvo y False si la ejecución continúa.
    */
-  private handleTraceLine(line: string): boolean {
-    const lineNum = parseInt(line.substring(`${TRACE_LINE}:`.length), 10);
+  private handleTraceLine(line: string, pipeTrace: boolean = false): boolean {
+    let lineNum;
+    if(!pipeTrace) {
+      lineNum = parseInt(line.substring(`${TRACE_LINE}:`.length), 10);
+    }
+    else {
+      lineNum = parseInt(line.substring(`${PIPE_TRACE_LINE}:`.length), 10);
+    }
 
     let stopReason: "entry" | "breakpoint" | "step" | undefined;
 
@@ -382,7 +403,7 @@ export class BatchRuntime extends EventEmitter {
       // Comprobar si hay un breakpoint en la línea actual o si estamos en modo paso a paso
       if (bps && bps.some((bp) => bp.line === this.currentLine)) {
         stopReason = "breakpoint";
-      } else if (this.isStepping) {
+      } else if (this.isStepping && !pipeTrace) {
         // En Step Over no nos detenemos dentro de una subrutina
         if (
           this.stepOverTargetDepth === undefined ||

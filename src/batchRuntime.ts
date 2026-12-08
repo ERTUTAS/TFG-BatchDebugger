@@ -183,7 +183,12 @@ export class BatchRuntime extends EventEmitter {
   private isStepping = false;
   private stopOnEntryRequested = false;
   private isCollectingVariables = false;
+  private isCollectingPipeOutput = false;
+  private lastPartOfPipeOutput = false;
+  private lastPipeTmpName: string | null = null;  // TODO igual poner ademas de return el comando que se ejecuto
+  private returnValueTTL = 0;
   private stdoutBuffer = "";
+  private collectorBuffer = "";
   private isWaitingForInput = false;
   private inputKind: inputKind | null = null;
 
@@ -329,14 +334,18 @@ export class BatchRuntime extends EventEmitter {
           }
           break;
         case PIPE_OUT_START:
+          this.isCollectingPipeOutput = true;
+          this.lastPartOfPipeOutput = trimmed.includes(":last");
+          this.collectorBuffer = "";
           break;
         case PIPE_OUT_END:
+          this.handlePipeOutputEnd();
           break;
         case VARS_START:
           // Empieza la muestra de variables, activamos el flag para que las
-          // siguientes líneas se acumulen en stdoutBuffer
+          // siguientes líneas se acumulen en collectorBuffer
           this.isCollectingVariables = true;
-          this.stdoutBuffer = "";
+          this.collectorBuffer = "";
           break;
         case VARS_END:
           this.handleVarsEnd();
@@ -416,6 +425,18 @@ export class BatchRuntime extends EventEmitter {
       return false;
     }
 
+    // Al acabarse el time to live de la variable retorno (que es por norma general solo
+    // la linea siguiente) la eliminamos
+    if(this.returnValueTTL <= 0) {
+      if (this.variables.has("( return )")) {
+        this.variables.delete("( return )");
+      }
+    }
+    else {
+      --this.returnValueTTL;
+    }
+
+
     this.currentLine = Math.max(0, lineNum - 1);
     this.currentColumn = columnNum !== undefined ? Math.max(0, columnNum) : undefined;
     this.currentColumnEnd = columnNumEnd !== undefined ? Math.max(0, columnNumEnd) : undefined;
@@ -470,7 +491,7 @@ export class BatchRuntime extends EventEmitter {
   private handleVarsEnd(): void {
     this.isCollectingVariables = false;
 
-    const variables = this.stdoutBuffer
+    const variables = this.collectorBuffer
       .split(/\r?\n/)
       .filter((variableLine) => variableLine.includes("="));
 
@@ -491,7 +512,18 @@ export class BatchRuntime extends EventEmitter {
       }
     }
 
-    this.stdoutBuffer = "";
+    this.collectorBuffer = "";
+  }
+
+  /**
+   * Maneja el final de la salida de un pipe, desactivando la recolección de salida del pipe.
+   */
+  private handlePipeOutputEnd(): void {
+    this.isCollectingPipeOutput = false;
+    this.variables.set("( return )", new RuntimeVariable("( return )", this.collectorBuffer));
+    this.returnValueTTL = 1; // La variable de retorno se mantendrá durante una línea más
+    this.lastPartOfPipeOutput = false;
+    this.collectorBuffer = "";
   }
 
   /**
@@ -501,10 +533,24 @@ export class BatchRuntime extends EventEmitter {
   private handleDefaultOutput(line: string): void {
     // Si estamos mirando la salida del comando set, guardamos en el buffer
     if (this.isCollectingVariables) {
-      this.stdoutBuffer += line + "\n";
+      this.collectorBuffer += line + "\n";
+      return;
     }
+
+    // Si estamos mirando la salida de un pipe, guardamos en el buffer
+    if (this.isCollectingPipeOutput) {
+      this.collectorBuffer += line + "\n";
+
+      // Solo salimos de handelDefaultOption si no es el resultado final del pipe,
+      // ya que en ese caso además de guardar en el buffer mostrar en consola como
+      // ocurriría en ejecución normal.
+      if (!this.lastPartOfPipeOutput) {
+        return;
+      }
+    }
+
     // En caso contrario enviamos el evento para mostrar por consola lo que vería el usuario
-    else if (line.length > 0) {
+    if (line.length > 0) {
       this.sendEvent(
         "output",
         "out",

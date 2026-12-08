@@ -334,7 +334,9 @@ function instrumentPipe(
     } else {
       out.push(`@type "${PIPE_TMP_FILE(pipeTmpCont - 1)}" | ${cmd} > "${PIPE_TMP_FILE(pipeTmpCont)}"`);
     }
-    out.push(`@echo ${PIPE_OUT_START}`);
+
+    let lastPipe = i === commands.length - 1;
+    out.push(`@echo ${PIPE_OUT_START}${lastPipe ? ":last" : ""}`);
     out.push(`@type "${PIPE_TMP_FILE(pipeTmpCont)}"`);
     out.push(`@echo ${PIPE_OUT_END}`);
     pipeTmpCont++;

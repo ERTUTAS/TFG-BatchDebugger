@@ -190,7 +190,16 @@ function visitAst(
 
     if (node.type === "pipe_stmt") {
       const commands = node.children.filter((child) => child.type === "cmd");
-      pipeLines.set(node.startPosition.row, commands.map((cmd) => [cmd.text, cmd.startPosition.column, cmd.endPosition.column]));
+      if (pipeLines.has(node.startPosition.row)) {
+        let cmdsAlreadyOnMap : [string, number, number][];
+        cmdsAlreadyOnMap = pipeLines.get(node.startPosition.row)!;
+        for (let cmd of commands.reverse()) {
+          cmdsAlreadyOnMap.unshift([cmd.text, cmd.startPosition.column, cmd.endPosition.column]);
+        }
+      }
+      else {
+        pipeLines.set(node.startPosition.row, commands.map((cmd) => [cmd.text, cmd.startPosition.column, cmd.endPosition.column]));
+      }
     }
 
     if (node.type === "call_stmt") {

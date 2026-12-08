@@ -18,6 +18,8 @@ import {
   inputKind,
 } from "./batchInstrumenter";
 import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 
 export interface FileAccessor {
   isWindows: boolean;
@@ -178,6 +180,7 @@ export class BatchRuntime extends EventEmitter {
 
   private cmdProcess?: ChildProcess;
   private instrumentedPath?: string;
+  private pipesTempDir?: string;
 
   // Variables para controlar la simulación del depurador
   private isStepping = false;
@@ -227,8 +230,9 @@ export class BatchRuntime extends EventEmitter {
     this.stepOutTargetDepth = undefined;
     this.stepOverTargetDepth = undefined;
 
+    this.pipesTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "batch-dbg-pipes-"));
     // Lanzamos el cmd.exe y que ejecute el archivo instrumentado
-    this.instrumentedPath = await instrumentBatch(program);
+    this.instrumentedPath = await instrumentBatch(program, this.pipesTempDir);
     this.cmdProcess = spawn("cmd.exe", ["/C", this.instrumentedPath]);
 
     // Escuchamos la salida estándar del CMD
@@ -649,6 +653,18 @@ export class BatchRuntime extends EventEmitter {
         // Ignorar si el archivo ya fue eliminado o está bloqueado
       }
       this.instrumentedPath = undefined;
+    }
+
+    if (this.pipesTempDir) {
+      try {
+        fs.rmSync(this.pipesTempDir, {
+          recursive: true,
+          maxRetries: 3,
+        });
+      } catch {
+        // Ignorar si el directorio no existe ya
+      }
+      this.pipesTempDir = undefined;
     }
   }
 

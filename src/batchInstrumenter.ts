@@ -20,7 +20,7 @@ const INPUT_COMMANDS_NAMES = new Set([
   "choice",
 ]);
 
-const PIPE_TMP_FILE = (num: number) => `%TEMP%\\pipe_${num}.tmp`;
+const PIPE_TMP_FILE = (tmpDir: string, num: number) => `${tmpDir}\\pipe_${num}.tmp`;
 
 export const DEBUG_VAR: string = "__BATCH_DEBUG_VAR__";
 export const TRACE_LINE: string = "__TRACE_LINE__";
@@ -51,7 +51,7 @@ const nativeImport = new Function("specifier", "return import(specifier)") as (
  * @param path Path de archivo .bat
  * @returns Archivo .bat modificado para facilitar su depuracion
  */
-export async function instrumentBatch(path: string): Promise<string> {
+export async function instrumentBatch(path: string, tmpDir: string): Promise<string> {
   const originalCode = fs.readFileSync(path, "utf8");
   const lines = originalCode.split(/\r?\n/);
 
@@ -120,7 +120,7 @@ export async function instrumentBatch(path: string): Promise<string> {
     if(!pipeLines.has(i)) {
       out.push(lines[i]);
     } else {
-      pipeTmpCont = instrumentPipe(i, pipeLines.get(i)!, pipeTmpCont, out);
+      pipeTmpCont = instrumentPipe(i, pipeLines.get(i)!, tmpDir, pipeTmpCont, out);
     }
 
     if(inputLines.has(i)) {
@@ -326,12 +326,14 @@ function collectForBlocks(
  *
  * @param nLine Numero de linea
  * @param commands Los comandos que componen el pipe
+ * @param tmpDir Directorio en tmp donde se guardan los pipes temporales
  * @param pipeTmpCont Numero de archivos temporales para pipe actuales
  * @param out La salida instrumenteBatch
  */
 function instrumentPipe(
   nLine: number,
   commands: [string, number, number][],
+  tmpDir: string,
   pipeTmpCont: number,
   out: string[],
 ): number {
@@ -339,14 +341,14 @@ function instrumentPipe(
     out.push(`@echo ${PIPE_TRACE_LINE}:${nLine + 1}:${startCol}:${endCol}`);
     out.push("@pause >nul");
     if (i === 0) {
-      out.push(`${cmd} > "${PIPE_TMP_FILE(pipeTmpCont)}"`);
+      out.push(`${cmd} > "${PIPE_TMP_FILE(tmpDir, pipeTmpCont)}"`);
     } else {
-      out.push(`@type "${PIPE_TMP_FILE(pipeTmpCont - 1)}" | ${cmd} > "${PIPE_TMP_FILE(pipeTmpCont)}"`);
+      out.push(`@type "${PIPE_TMP_FILE(tmpDir, pipeTmpCont - 1)}" | ${cmd} > "${PIPE_TMP_FILE(tmpDir, pipeTmpCont)}"`);
     }
 
     let lastPipe = i === commands.length - 1;
     out.push(`@echo ${PIPE_OUT_START}${lastPipe ? ":last" : ""}`);
-    out.push(`@type "${PIPE_TMP_FILE(pipeTmpCont)}"`);
+    out.push(`@type "${PIPE_TMP_FILE(tmpDir, pipeTmpCont)}"`);
     out.push(`@echo ${PIPE_OUT_END}`);
     pipeTmpCont++;
   }

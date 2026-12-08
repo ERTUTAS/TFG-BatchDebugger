@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import Parser from "tree-sitter";
+import * as p from "path";
 
 const INSTRUMENTABLE_NODES = new Set([
   "variable_assignment",
@@ -14,10 +15,9 @@ const INSTRUMENTABLE_NODES = new Set([
   "cmd",
 ]);
 
-const INPUT_COMMANDS_NAMES = new Set([
-  "pause",
-  "choice",
-]);
+const INPUT_COMMANDS_NAMES = new Set(["pause", "choice"]);
+const filesBeingInstrumented = new Set<string>();
+export const instrumentedFiles = new Set<string>();
 
 export const DEBUG_VAR: string = "__BATCH_DEBUG_VAR__";
 export const TRACE_LINE: string = "__TRACE_LINE__";
@@ -29,6 +29,8 @@ export const INPUT_LINE_START: string = "__INPUT_LINE_START__";
 export const INPUT_LINE_END: string = "__INPUT_LINE_END__";
 export const CALL_START: string = "__CALL_START__";
 export const CALL_END: string = "__CALL_END__";
+export const FILE_START: string = "__FILE_START__";
+export const FILE_END: string = "__FILE_END__";
 export type inputKind = "set" | "choice" | "pause";
 
 /*
@@ -46,6 +48,14 @@ const nativeImport = new Function("specifier", "return import(specifier)") as (
  * @returns Archivo .bat modificado para facilitar su depuracion
  */
 export async function instrumentBatch(path: string): Promise<string> {
+  const normalizedPath = p.resolve(path);
+  const instrumentedPath = normalizedPath + ".instrumented.bat";
+
+  if (filesBeingInstrumented.has(normalizedPath)) {
+    return instrumentedPath;
+  }
+
+  filesBeingInstrumented.add(normalizedPath);
   const originalCode = fs.readFileSync(path, "utf8");
   const lines = originalCode.split(/\r?\n/);
 
@@ -64,9 +74,17 @@ export async function instrumentBatch(path: string): Promise<string> {
   const linesToInstrument = new Set<number>();
   const inputLines = new Map<number, inputKind>();
   const batchVariableNames = new Set<string>();
-  const callTargets: { line: number; target: string }[] = [];
+  const callTargets = new Map<number, string>();
+  const dynamicCallTargets = new Map<number, string>();
 
-  visitAst(tree.rootNode, linesToInstrument, inputLines, batchVariableNames, callTargets);
+  visitAst(
+    tree.rootNode,
+    linesToInstrument,
+    inputLines,
+    batchVariableNames,
+    callTargets,
+    dynamicCallTargets,
+  );
 
   const forBlocks: {
     startRow: number;
@@ -76,7 +94,14 @@ export async function instrumentBatch(path: string): Promise<string> {
 
   collectForBlocks(tree.rootNode, forBlocks);
 
+  // Instrumentar los archivos externos llamados desde este Batch.
+  const instrumentedCalls = await instrumentExternalCalls(
+    callTargets,
+    normalizedPath,
+  );
+
   const out: string[] = [];
+  out.push(`@echo ${FILE_START}:${path}`);
 
   // Hace un echo de todas las variables detectadas en el script completo al inicio
   if (batchVariableNames.size > 0) {
@@ -95,30 +120,51 @@ export async function instrumentBatch(path: string): Promise<string> {
 
     // Si se espera una entrada de usuario hacemos echo para indicar el numero de linea
     // y asi en runtime se abre un pipe para pasar la entrada de usuario al proceso CMD
-    if(inputLines.has(i)) {
+    if (inputLines.has(i)) {
       const kind: inputKind = inputLines.get(i)!;
       out.push(`@echo ${INPUT_LINE_START}:${kind}`);
     }
 
     // Marcar punto de inicio de call
-    for (const call of callTargets) {
-      if (call.line === i + 1) {
-        out.push(`@echo ${CALL_START}:${call.line}`);
-      }
+    const callTarget = callTargets.get(i + 1);
+    const dynamicCallTarget = dynamicCallTargets.get(i + 1);
+    if (callTarget) {
+      out.push(`@echo ${CALL_START}:${i + 1}:${callTarget}`);
+    } else if (dynamicCallTarget) {
+      out.push(`@echo ${CALL_START}:${i + 1}:${dynamicCallTarget}`);
     }
 
-    out.push(lines[i]);
+    // Marcar el final del archivo antes de ejecutar exit /b.
+    if (/^exit\s+\/b(?:\s|$)/i.test(lines[i])) {
+      out.push(`@echo ${FILE_END}:${path}`);
+    }
 
-    if(inputLines.has(i)) {
+    const instrumentedCall = instrumentedCalls.get(i + 1);
+    if (instrumentedCall) {
+      const callTarget = callTargets.get(i + 1);
+      if (callTarget) {
+        const originalTarget = lines[i].includes(`"${callTarget}"`)
+          ? `"${callTarget}"`
+          : callTarget;
+
+        out.push(lines[i].replace(originalTarget, `"${instrumentedCall}"`));
+      } else {
+        out.push(lines[i]);
+      }
+    } else {
+      out.push(lines[i]);
+    }
+
+    if (inputLines.has(i)) {
       out.push("@echo.");
       out.push(`@echo ${INPUT_LINE_END}`);
     }
 
     // Marcar punto de retorno de call
-    for (const call of callTargets) {
-      if (call.line === i + 1) {
-        out.push(`@echo ${CALL_END}:${call.line}`);
-      }
+    if (callTarget) {
+      out.push(`@echo ${CALL_END}:${i + 1}:${callTarget}`);
+    } else if (dynamicCallTarget) {
+      out.push(`@echo ${CALL_END}:${i + 1}:${dynamicCallTarget}`);
     }
 
     // Capturar la variable al comienzo de cada iteración.
@@ -143,9 +189,11 @@ export async function instrumentBatch(path: string): Promise<string> {
     }
   }
 
-  const inst = path + ".instrumented.bat";
-  fs.writeFileSync(inst, out.join("\r\n"));
-  return inst;
+  out.push(`@echo ${FILE_END}:${path}`);
+  fs.writeFileSync(instrumentedPath, out.join("\r\n"));
+  instrumentedFiles.add(instrumentedPath);
+  filesBeingInstrumented.delete(normalizedPath);
+  return instrumentedPath;
 }
 
 /**
@@ -161,7 +209,8 @@ function visitAst(
   linesToInstrument: Set<number>,
   inputLines: Map<number, inputKind>,
   batchVariableNames: Set<string>,
-  callTargets: { line: number; target: string }[],
+  callTargets: Map<number, string>,
+  dynamicCallTargets: Map<number, string>,
 ): void {
   if (!node.isMissing) {
     if (INSTRUMENTABLE_NODES.has(node.type)) {
@@ -174,18 +223,27 @@ function visitAst(
     }
     if (node.type === "call_stmt") {
       const target = getCallTarget(node);
+      const line = node.startPosition.row + 1;
       if (target) {
-        callTargets.push({
-          line: node.startPosition.row + 1,
-          target,
-        });
+        if (target.includes("%") || target.includes("!")) {
+          dynamicCallTargets.set(line, target);
+        } else {
+          callTargets.set(line, target);
+        }
       }
     }
     extractVariables(node, batchVariableNames);
   }
 
   for (const child of node.children) {
-    visitAst(child, linesToInstrument, inputLines, batchVariableNames, callTargets);
+    visitAst(
+      child,
+      linesToInstrument,
+      inputLines,
+      batchVariableNames,
+      callTargets,
+      dynamicCallTargets,
+    );
   }
 }
 
@@ -236,8 +294,12 @@ function extractVariables(
     } else if (child.type === "prompt_assignment") {
       for (const promptChild of child.children) {
         if (promptChild && promptChild.type === "variable_name") {
-          const equalColumnStart = promptChild.nextSibling?.startPosition.column;
-          const variableName = line.slice(promptChild.startPosition.column, equalColumnStart);
+          const equalColumnStart =
+            promptChild.nextSibling?.startPosition.column;
+          const variableName = line.slice(
+            promptChild.startPosition.column,
+            equalColumnStart,
+          );
           batchVariableNames.add(variableName);
           break;
         }
@@ -303,8 +365,43 @@ function getCallTarget(node: Parser.SyntaxNode): string | undefined {
 function isInputCommand(node: Parser.SyntaxNode): boolean {
   // El primer hijo del tipo cmd es el nodo de nombre del comando
   // En caso de que no sea un cmd, puede ser un set con /p
-  return (node.type === "cmd" &&
-    node.firstChild !== null &&
-    INPUT_COMMANDS_NAMES.has(node.firstChild.text))
-    || (node.type === "variable_assignment" && node.children[1].type === "prompt_assignment");
+  return (
+    (node.type === "cmd" &&
+      node.firstChild !== null &&
+      INPUT_COMMANDS_NAMES.has(node.firstChild.text)) ||
+    (node.type === "variable_assignment" &&
+      node.children[1].type === "prompt_assignment")
+  );
+}
+
+/**
+ * Instrumenta los archivos externos a los que apunta el conjunto de llamadas CALL.
+ *
+ * @param callTargets Llamadas CALL detectadas en el archivo.
+ * @param sourcePath Ruta del archivo Batch que contiene las llamadas.
+ * @returns Mapa que relaciona cada línea CALL con la ruta instrumentada.
+ */
+async function instrumentExternalCalls(
+  callTargets: Map<number, string>,
+  sourcePath: string,
+): Promise<Map<number, string>> {
+  const instrumentedCalls = new Map<number, string>();
+
+  for (const [line, target] of callTargets) {
+    const isExternalFile =
+      !target.startsWith(":") && /\.(bat|cmd)$/i.test(target);
+
+    if (isExternalFile) {
+      const targetPath = p.isAbsolute(target)
+        ? target
+        : p.resolve(p.dirname(sourcePath), target);
+
+      if (fs.existsSync(targetPath)) {
+        const externalInstrumentedPath = await instrumentBatch(targetPath);
+        instrumentedCalls.set(line, externalInstrumentedPath);
+      }
+    }
+  }
+
+  return instrumentedCalls;
 }

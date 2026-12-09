@@ -201,7 +201,7 @@ export class BatchRuntime extends EventEmitter {
   private isCollectingVariables = false;
   private isCollectingPipeOutput = false;
   private lastPartOfPipeOutput = false;
-  private lastPipeTmpName: string | null = null;  // TODO igual poner ademas de return el comando que se ejecuto
+  private lastPipeTmpName: string | null = null; // TODO igual poner ademas de return el comando que se ejecuto
   private returnValueTTL = 0;
   private stdoutBuffer = "";
   private collectorBuffer = "";
@@ -243,7 +243,9 @@ export class BatchRuntime extends EventEmitter {
     this.stepOutTargetDepth = undefined;
     this.stepOverTargetDepth = undefined;
 
-    this.pipesTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "batch-dbg-pipes-"));
+    this.pipesTempDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "batch-dbg-pipes-"),
+    );
     // Lanzamos el cmd.exe y que ejecute el archivo instrumentado
     this.instrumentedPath = await instrumentBatch(program, this.pipesTempDir);
     this.cmdProcess = spawn("cmd.exe", ["/C", this.instrumentedPath]);
@@ -431,10 +433,9 @@ export class BatchRuntime extends EventEmitter {
     let lineNum;
     let columnNum: number | undefined;
     let columnNumEnd: number | undefined;
-    if(!pipeTrace) {
+    if (!pipeTrace) {
       lineNum = parseInt(line.substring(`${TRACE_LINE}:`.length), 10);
-    }
-    else {
+    } else {
       const parts = line.split(":");
       lineNum = parseInt(parts[1], 10);
       columnNum = parseInt(parts[2], 10);
@@ -443,28 +444,29 @@ export class BatchRuntime extends EventEmitter {
 
     let stopReason: "entry" | "breakpoint" | "step" | undefined;
 
-    if (isNaN(lineNum)
-      || (columnNum !== undefined && isNaN(columnNum))
-      || (columnNumEnd !== undefined && isNaN(columnNumEnd))
+    if (
+      isNaN(lineNum) ||
+      (columnNum !== undefined && isNaN(columnNum)) ||
+      (columnNumEnd !== undefined && isNaN(columnNumEnd))
     ) {
       return false;
     }
 
     // Al acabarse el time to live de la variable retorno (que es por norma general solo
     // la linea siguiente) la eliminamos
-    if(this.returnValueTTL <= 0) {
+    if (this.returnValueTTL <= 0) {
       if (this.variables.has("( return )")) {
         this.variables.delete("( return )");
       }
-    }
-    else {
+    } else {
       --this.returnValueTTL;
     }
 
-
     this.currentLine = Math.max(0, lineNum - 1);
-    this.currentColumn = columnNum !== undefined ? Math.max(0, columnNum) : undefined;
-    this.currentColumnEnd = columnNumEnd !== undefined ? Math.max(0, columnNumEnd) : undefined;
+    this.currentColumn =
+      columnNum !== undefined ? Math.max(0, columnNum) : undefined;
+    this.currentColumnEnd =
+      columnNumEnd !== undefined ? Math.max(0, columnNumEnd) : undefined;
 
     // Obtener el archivo que está ejecutándose actualmente.
     const currentFile =
@@ -551,7 +553,10 @@ export class BatchRuntime extends EventEmitter {
    */
   private handlePipeOutputEnd(): void {
     this.isCollectingPipeOutput = false;
-    this.variables.set("( return )", new RuntimeVariable("( return )", this.collectorBuffer));
+    this.variables.set(
+      "( return )",
+      new RuntimeVariable("( return )", this.collectorBuffer),
+    );
     this.returnValueTTL = 1; // La variable de retorno se mantendrá durante una línea más
     this.lastPartOfPipeOutput = false;
     this.collectorBuffer = "";

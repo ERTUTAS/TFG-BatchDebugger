@@ -20,7 +20,8 @@ const INPUT_COMMANDS_NAMES = new Set(["pause", "choice"]);
 const filesBeingInstrumented = new Set<string>();
 export const instrumentedFiles = new Set<string>();
 
-const PIPE_TMP_FILE = (tmpDir: string, num: number) => `${tmpDir}\\pipe_${num}.tmp`;
+const PIPE_TMP_FILE = (tmpDir: string, num: number) =>
+  `${tmpDir}\\pipe_${num}.tmp`;
 
 export const DEBUG_VAR: string = "__BATCH_DEBUG_VAR__";
 export const TRACE_LINE: string = "__TRACE_LINE__";
@@ -54,7 +55,10 @@ const nativeImport = new Function("specifier", "return import(specifier)") as (
  * @returns Archivo .bat modificado para facilitar su depuracion
  */
 
-export async function instrumentBatch(path: string, tmpDir: string): Promise<string> {
+export async function instrumentBatch(
+  path: string,
+  tmpDir: string,
+): Promise<string> {
   const normalizedPath = p.resolve(path);
   const instrumentedPath = normalizedPath + ".instrumented.bat";
 
@@ -107,6 +111,7 @@ export async function instrumentBatch(path: string, tmpDir: string): Promise<str
   const instrumentedCalls = await instrumentExternalCalls(
     callTargets,
     normalizedPath,
+    tmpDir,
   );
 
   const out: string[] = [];
@@ -162,12 +167,18 @@ export async function instrumentBatch(path: string, tmpDir: string): Promise<str
         out.push(lines[i]);
       }
     } else {
-       // Se comprueba si la linea actual es un pipe, para en caso de serlo, instrumetarla
-       // en varias lineas o si no sacar la linea tal cual al output
+      // Se comprueba si la linea actual es un pipe, para en caso de serlo, instrumetarla
+      // en varias lineas o si no sacar la linea tal cual al output
       if (!pipeLines.has(i)) {
         out.push(lines[i]);
       } else {
-        pipeTmpCont = instrumentPipe(i, pipeLines.get(i)!, tmpDir, pipeTmpCont, out);
+        pipeTmpCont = instrumentPipe(
+          i,
+          pipeLines.get(i)!,
+          tmpDir,
+          pipeTmpCont,
+          out,
+        );
       }
     }
 
@@ -242,14 +253,24 @@ function visitAst(
     if (node.type === "pipe_stmt") {
       const commands = node.children.filter((child) => child.type === "cmd");
       if (pipeLines.has(node.startPosition.row)) {
-        let cmdsAlreadyOnMap : [string, number, number][];
+        let cmdsAlreadyOnMap: [string, number, number][];
         cmdsAlreadyOnMap = pipeLines.get(node.startPosition.row)!;
         for (let cmd of commands.reverse()) {
-          cmdsAlreadyOnMap.unshift([cmd.text, cmd.startPosition.column, cmd.endPosition.column]);
+          cmdsAlreadyOnMap.unshift([
+            cmd.text,
+            cmd.startPosition.column,
+            cmd.endPosition.column,
+          ]);
         }
-      }
-      else {
-        pipeLines.set(node.startPosition.row, commands.map((cmd) => [cmd.text, cmd.startPosition.column, cmd.endPosition.column]));
+      } else {
+        pipeLines.set(
+          node.startPosition.row,
+          commands.map((cmd) => [
+            cmd.text,
+            cmd.startPosition.column,
+            cmd.endPosition.column,
+          ]),
+        );
       }
     }
 
@@ -408,7 +429,9 @@ function instrumentPipe(
     if (i === 0) {
       out.push(`${cmd} > "${PIPE_TMP_FILE(tmpDir, pipeTmpCont)}"`);
     } else {
-      out.push(`@type "${PIPE_TMP_FILE(tmpDir, pipeTmpCont - 1)}" | ${cmd} > "${PIPE_TMP_FILE(tmpDir, pipeTmpCont)}"`);
+      out.push(
+        `@type "${PIPE_TMP_FILE(tmpDir, pipeTmpCont - 1)}" | ${cmd} > "${PIPE_TMP_FILE(tmpDir, pipeTmpCont)}"`,
+      );
     }
 
     let lastPipe = i === commands.length - 1;
@@ -454,6 +477,7 @@ function isInputCommand(node: Parser.SyntaxNode): boolean {
 async function instrumentExternalCalls(
   callTargets: Map<number, string>,
   sourcePath: string,
+  tmpDir: string,
 ): Promise<Map<number, string>> {
   const instrumentedCalls = new Map<number, string>();
 
@@ -467,7 +491,10 @@ async function instrumentExternalCalls(
         : p.resolve(p.dirname(sourcePath), target);
 
       if (fs.existsSync(targetPath)) {
-        const externalInstrumentedPath = await instrumentBatch(targetPath);
+        const externalInstrumentedPath = await instrumentBatch(
+          targetPath,
+          tmpDir,
+        );
         instrumentedCalls.set(line, externalInstrumentedPath);
       }
     }

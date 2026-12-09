@@ -2,6 +2,7 @@ import { EventEmitter } from "events";
 import { spawn, ChildProcess } from "child_process";
 import {
   instrumentBatch,
+  instrumentedFiles,
   DEBUG_VAR,
   TRACE_LINE,
   PIPE_TRACE_LINE,
@@ -15,6 +16,8 @@ import {
   INPUT_LINE_END,
   CALL_START,
   CALL_END,
+  FILE_START,
+  FILE_END,
   inputKind,
 } from "./batchInstrumenter";
 import * as fs from "fs";
@@ -124,6 +127,16 @@ export class BatchRuntime extends EventEmitter {
   public get sourceFile() {
     return this._sourceFile;
   }
+  // Pila de archivos que se han llamado con CALL.
+  private fileStack: string[] = [];
+  private sourceContextStack: {
+    sourceFile: string;
+    sourceLines: string[];
+    instructions: Word[];
+    starts: number[];
+    ends: number[];
+    currentLine: number;
+  }[] = [];
 
   private variables = new Map<string, RuntimeVariable>();
   private batchVariableNames = new Set<string>();
@@ -296,7 +309,9 @@ export class BatchRuntime extends EventEmitter {
         input = ""; // Eliminar la basura
       }
 
-      this.cmdProcess.stdin.write(input + (this.inputKind === "choice" ? "" : "\n"));
+      this.cmdProcess.stdin.write(
+        input + (this.inputKind === "choice" ? "" : "\n"),
+      );
     }
   }
 
@@ -365,6 +380,12 @@ export class BatchRuntime extends EventEmitter {
           break;
         case CALL_END:
           this.handleCallEnd();
+          break;
+        case FILE_START:
+          this.handleFileStart(line);
+          break;
+        case FILE_END:
+          this.handleFileEnd();
           break;
         case INPUT_LINE_START:
           this.isWaitingForInput = true;
@@ -445,11 +466,17 @@ export class BatchRuntime extends EventEmitter {
     this.currentColumn = columnNum !== undefined ? Math.max(0, columnNum) : undefined;
     this.currentColumnEnd = columnNumEnd !== undefined ? Math.max(0, columnNumEnd) : undefined;
 
+    // Obtener el archivo que está ejecutándose actualmente.
+    const currentFile =
+      this.fileStack.length > 0
+        ? this.normalizePathAndCasing(this.fileStack[this.fileStack.length - 1])
+        : this._sourceFile;
+
     if (this.stopOnEntryRequested) {
       this.stopOnEntryRequested = false;
       stopReason = "entry";
     } else {
-      const bps = this.breakPoints.get(this._sourceFile);
+      const bps = this.breakPoints.get(currentFile);
 
       // Comprobar si hay un breakpoint en la línea actual o si estamos en modo paso a paso
       if (bps && bps.some((bp) => bp.line === this.currentLine)) {
@@ -511,7 +538,7 @@ export class BatchRuntime extends EventEmitter {
         // Solo cambiamos o añadimos el valor de la variable si es una de las variables
         // que hemos marcado para depuración al principio del script
         if (this.batchVariableNames.has(lowerName)) {
-          this.variables.set(name, new RuntimeVariable(name, value));
+          this.variables.set(lowerName, new RuntimeVariable(name, value));
         }
       }
     }
@@ -607,19 +634,59 @@ export class BatchRuntime extends EventEmitter {
    * @param line Línea que contiene la marca de inicio de CALL.
    */
   private handleCallStart(line: string): void {
-    const callLine = parseInt(line.substring(`${CALL_START}:`.length), 10);
+    const markerData = line.substring(`${CALL_START}:`.length);
+    const separatorIndex = markerData.indexOf(":");
+    if (separatorIndex < 0) {
+      return;
+    }
+    const currentFile =
+      this.fileStack.length > 0
+        ? this.normalizePathAndCasing(this.fileStack[this.fileStack.length - 1])
+        : this._sourceFile;
+    const callLine = parseInt(markerData.substring(0, separatorIndex), 10);
+    const callTarget = this.resolveCallTarget(
+      markerData.substring(separatorIndex + 1),
+    );
+    const isExternalFile =
+      !callTarget.startsWith(":") && /\.(bat|cmd)$/i.test(callTarget);
+    if (isExternalFile) {
+      const targetPath = path.isAbsolute(callTarget)
+        ? callTarget
+        : path.resolve(path.dirname(currentFile), callTarget);
 
+      if (!fs.existsSync(targetPath)) {
+        return;
+      }
+    }
     if (!isNaN(callLine)) {
       const frame: IRuntimeStackFrame = {
         index: this.callStack.length + 1,
-        name: `CALL línea ${callLine}`,
-        file: this._sourceFile,
+        name: `CALL ${callTarget} (línea ${callLine})`,
+        file: currentFile,
         line: callLine - 1,
         column: 0,
       };
 
       this.callStack.push(frame);
     }
+  }
+
+  /**
+   * Resuelve las variables utilizadas en el destino de una llamada CALL,
+   * sustituyendo las referencias por sus valores actuales.
+   * @param target Destino de la llamada CALL que puede contener variables.
+   * @returns Destino de la llamada con las variables resueltas.
+   */
+  private resolveCallTarget(target: string): string {
+    return target.replace(
+      /%([^%]+)%|!([^!]+)!/g,
+      (match, percentName, delayedName) => {
+        const variableName = (percentName || delayedName).toLowerCase();
+        const variable = this.variables.get(variableName);
+
+        return variable ? String(variable.value) : match;
+      },
+    );
   }
 
   /**
@@ -643,17 +710,63 @@ export class BatchRuntime extends EventEmitter {
   }
 
   /**
-   * Eliminamos el archivo temporal instrumentado si existe. Esto se llama cuando el proceso de depuración termina o se cierra.
+   * Procesa la marca de inicio de un archivo Batch,
+   * extrae su ruta y la añade a la pila de archivos activos.
+   * @param line Línea que contiene la marca de inicio del archivo.
+   */
+  private handleFileStart(line: string): void {
+    const filePath = line.substring(`${FILE_START}:`.length);
+    this.fileStack.push(filePath);
+    this.sourceContextStack.push({
+      sourceFile: this._sourceFile,
+      sourceLines: this.sourceLines,
+      instructions: this.instructions,
+      starts: this.starts,
+      ends: this.ends,
+      currentLine: this.currentLine,
+    });
+
+    this._sourceFile = this.normalizePathAndCasing(filePath);
+    this.initializeContents(fs.readFileSync(filePath));
+    this.currentLine = 0;
+  }
+
+  /**
+   * Procesa la marca de finalización de un archivo Batch,
+   * restaura el contexto del archivo anterior
+   * y elimina el archivo de la pila de archivos activos.
+   */
+  private handleFileEnd(): void {
+    if (this.fileStack.length > 0) {
+      this.fileStack.pop();
+    }
+
+    const previousContext = this.sourceContextStack.pop();
+    if (previousContext) {
+      this._sourceFile = previousContext.sourceFile;
+      this.sourceLines = previousContext.sourceLines;
+      this.instructions = previousContext.instructions;
+      this.starts = previousContext.starts;
+      this.ends = previousContext.ends;
+      this.currentLine = previousContext.currentLine;
+    }
+  }
+
+  /**
+   * Eliminamos los archivos temporales instrumentados. Esto se llama cuando el proceso de depuración termina o se cierra.
    */
   private cleanupTempFile() {
-    if (this.instrumentedPath && fs.existsSync(this.instrumentedPath)) {
-      try {
-        fs.unlinkSync(this.instrumentedPath);
-      } catch (e) {
-        // Ignorar si el archivo ya fue eliminado o está bloqueado
+    for (const file of instrumentedFiles) {
+      if (fs.existsSync(file)) {
+        try {
+          fs.unlinkSync(file);
+        } catch (e) {
+          // Ignorar si el archivo está bloqueado o ya fue eliminado.
+        }
       }
-      this.instrumentedPath = undefined;
     }
+    instrumentedFiles.clear();
+    this.instrumentedPath = undefined;
 
     if (this.pipesTempDir) {
       try {

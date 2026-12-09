@@ -5,6 +5,9 @@ import {
   instrumentedFiles,
   DEBUG_VAR,
   TRACE_LINE,
+  PIPE_TRACE_LINE,
+  PIPE_OUT_START,
+  PIPE_OUT_END,
   VARS_START,
   VARS_END,
   FOR_VAR,
@@ -18,6 +21,7 @@ import {
   inputKind,
 } from "./batchInstrumenter";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 
 export interface FileAccessor {
@@ -43,6 +47,7 @@ interface IRuntimeStackFrame {
   file: string;
   line: number;
   column?: number;
+  endColumn?: number;
   instruction?: number;
 }
 
@@ -151,7 +156,22 @@ export class BatchRuntime extends EventEmitter {
     this._currentLine = x;
     this.instruction = this.starts[x];
   }
-  //private currentColumn: number | undefined;
+
+  private _currentColumn: number | undefined;
+  private get currentColumn() {
+    return this._currentColumn;
+  }
+  private set currentColumn(x) {
+    this._currentColumn = x;
+  }
+
+  private _currentColumnEnd: number | undefined;
+  private get currentColumnEnd() {
+    return this._currentColumnEnd;
+  }
+  private set currentColumnEnd(x) {
+    this._currentColumnEnd = x;
+  }
 
   // Esta es la siguiente instrucción que se 'ejecutará'.
   public instruction = 0;
@@ -173,12 +193,18 @@ export class BatchRuntime extends EventEmitter {
 
   private cmdProcess?: ChildProcess;
   private instrumentedPath?: string;
+  private pipesTempDir?: string;
 
   // Variables para controlar la simulación del depurador
   private isStepping = false;
   private stopOnEntryRequested = false;
   private isCollectingVariables = false;
+  private isCollectingPipeOutput = false;
+  private lastPartOfPipeOutput = false;
+  private lastPipeTmpName: string | null = null;  // TODO igual poner ademas de return el comando que se ejecuto
+  private returnValueTTL = 0;
   private stdoutBuffer = "";
+  private collectorBuffer = "";
   private isWaitingForInput = false;
   private inputKind: inputKind | null = null;
 
@@ -217,8 +243,9 @@ export class BatchRuntime extends EventEmitter {
     this.stepOutTargetDepth = undefined;
     this.stepOverTargetDepth = undefined;
 
+    this.pipesTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "batch-dbg-pipes-"));
     // Lanzamos el cmd.exe y que ejecute el archivo instrumentado
-    this.instrumentedPath = await instrumentBatch(program);
+    this.instrumentedPath = await instrumentBatch(program, this.pipesTempDir);
     this.cmdProcess = spawn("cmd.exe", ["/C", this.instrumentedPath]);
 
     // Escuchamos la salida estándar del CMD
@@ -301,6 +328,7 @@ export class BatchRuntime extends EventEmitter {
     }
 
     while (this.outputQueue.length > 0) {
+      let shouldPause;
       const line = this.outputQueue.shift()!;
       const trimmed = line.trim();
 
@@ -312,16 +340,31 @@ export class BatchRuntime extends EventEmitter {
           break;
         case TRACE_LINE:
           // Si tenemos que detener la ejecución, salimos de processQueue
-          const shouldPause = this.handleTraceLine(line);
+          shouldPause = this.handleTraceLine(line);
           if (shouldPause) {
             return;
           }
           break;
+        case PIPE_TRACE_LINE:
+          // Si tenemos que detener la ejecución, salimos de processQueue
+          shouldPause = this.handleTraceLine(line, true);
+          if (shouldPause) {
+            return;
+          }
+          break;
+        case PIPE_OUT_START:
+          this.isCollectingPipeOutput = true;
+          this.lastPartOfPipeOutput = trimmed.includes(":last");
+          this.collectorBuffer = "";
+          break;
+        case PIPE_OUT_END:
+          this.handlePipeOutputEnd();
+          break;
         case VARS_START:
           // Empieza la muestra de variables, activamos el flag para que las
-          // siguientes líneas se acumulen en stdoutBuffer
+          // siguientes líneas se acumulen en collectorBuffer
           this.isCollectingVariables = true;
-          this.stdoutBuffer = "";
+          this.collectorBuffer = "";
           break;
         case VARS_END:
           this.handleVarsEnd();
@@ -384,16 +427,44 @@ export class BatchRuntime extends EventEmitter {
    * @param line Linea de salida que contiene el número de línea real del script batch.
    * @returns True si la ejecución se detuvo y False si la ejecución continúa.
    */
-  private handleTraceLine(line: string): boolean {
-    const lineNum = parseInt(line.substring(`${TRACE_LINE}:`.length), 10);
+  private handleTraceLine(line: string, pipeTrace: boolean = false): boolean {
+    let lineNum;
+    let columnNum: number | undefined;
+    let columnNumEnd: number | undefined;
+    if(!pipeTrace) {
+      lineNum = parseInt(line.substring(`${TRACE_LINE}:`.length), 10);
+    }
+    else {
+      const parts = line.split(":");
+      lineNum = parseInt(parts[1], 10);
+      columnNum = parseInt(parts[2], 10);
+      columnNumEnd = parseInt(parts[3], 10);
+    }
 
     let stopReason: "entry" | "breakpoint" | "step" | undefined;
 
-    if (isNaN(lineNum)) {
+    if (isNaN(lineNum)
+      || (columnNum !== undefined && isNaN(columnNum))
+      || (columnNumEnd !== undefined && isNaN(columnNumEnd))
+    ) {
       return false;
     }
 
+    // Al acabarse el time to live de la variable retorno (que es por norma general solo
+    // la linea siguiente) la eliminamos
+    if(this.returnValueTTL <= 0) {
+      if (this.variables.has("( return )")) {
+        this.variables.delete("( return )");
+      }
+    }
+    else {
+      --this.returnValueTTL;
+    }
+
+
     this.currentLine = Math.max(0, lineNum - 1);
+    this.currentColumn = columnNum !== undefined ? Math.max(0, columnNum) : undefined;
+    this.currentColumnEnd = columnNumEnd !== undefined ? Math.max(0, columnNumEnd) : undefined;
 
     // Obtener el archivo que está ejecutándose actualmente.
     const currentFile =
@@ -414,7 +485,7 @@ export class BatchRuntime extends EventEmitter {
         // En Step Over no nos detenemos dentro de una subrutina
         if (
           this.stepOverTargetDepth === undefined ||
-          this.callStack.length <= this.stepOverTargetDepth
+          (this.callStack.length <= this.stepOverTargetDepth && !pipeTrace)
         ) {
           this.isStepping = false;
           this.stepOverTargetDepth = undefined;
@@ -451,7 +522,7 @@ export class BatchRuntime extends EventEmitter {
   private handleVarsEnd(): void {
     this.isCollectingVariables = false;
 
-    const variables = this.stdoutBuffer
+    const variables = this.collectorBuffer
       .split(/\r?\n/)
       .filter((variableLine) => variableLine.includes("="));
 
@@ -472,7 +543,18 @@ export class BatchRuntime extends EventEmitter {
       }
     }
 
-    this.stdoutBuffer = "";
+    this.collectorBuffer = "";
+  }
+
+  /**
+   * Maneja el final de la salida de un pipe, desactivando la recolección de salida del pipe.
+   */
+  private handlePipeOutputEnd(): void {
+    this.isCollectingPipeOutput = false;
+    this.variables.set("( return )", new RuntimeVariable("( return )", this.collectorBuffer));
+    this.returnValueTTL = 1; // La variable de retorno se mantendrá durante una línea más
+    this.lastPartOfPipeOutput = false;
+    this.collectorBuffer = "";
   }
 
   /**
@@ -482,10 +564,24 @@ export class BatchRuntime extends EventEmitter {
   private handleDefaultOutput(line: string): void {
     // Si estamos mirando la salida del comando set, guardamos en el buffer
     if (this.isCollectingVariables) {
-      this.stdoutBuffer += line + "\n";
+      this.collectorBuffer += line + "\n";
+      return;
     }
+
+    // Si estamos mirando la salida de un pipe, guardamos en el buffer
+    if (this.isCollectingPipeOutput) {
+      this.collectorBuffer += line + "\n";
+
+      // Solo salimos de handelDefaultOption si no es el resultado final del pipe,
+      // ya que en ese caso además de guardar en el buffer mostrar en consola como
+      // ocurriría en ejecución normal.
+      if (!this.lastPartOfPipeOutput) {
+        return;
+      }
+    }
+
     // En caso contrario enviamos el evento para mostrar por consola lo que vería el usuario
-    else if (line.length > 0) {
+    if (line.length > 0) {
       this.sendEvent(
         "output",
         "out",
@@ -671,6 +767,18 @@ export class BatchRuntime extends EventEmitter {
     }
     instrumentedFiles.clear();
     this.instrumentedPath = undefined;
+
+    if (this.pipesTempDir) {
+      try {
+        fs.rmSync(this.pipesTempDir, {
+          recursive: true,
+          maxRetries: 3,
+        });
+      } catch {
+        // Ignorar si el directorio no existe ya
+      }
+      this.pipesTempDir = undefined;
+    }
   }
 
   /**
@@ -791,7 +899,8 @@ export class BatchRuntime extends EventEmitter {
       name: `Línea ${this.currentLine + 1}`,
       file: this._sourceFile,
       line: this.currentLine,
-      column: 0,
+      column: this.currentColumn,
+      endColumn: this.currentColumnEnd,
     });
 
     for (let i = this.callStack.length - 1; i >= 0; i--) {
@@ -803,6 +912,7 @@ export class BatchRuntime extends EventEmitter {
         file: frame.file,
         line: frame.line,
         column: frame.column,
+        endColumn: frame.endColumn,
         instruction: frame.instruction,
       });
     }

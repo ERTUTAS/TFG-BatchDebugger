@@ -491,6 +491,9 @@ export class BatchDebugSession extends LoggingDebugSession {
           sf.name = `${f.name} ${address}`;
           sf.instructionPointerReference = address;
         }
+        if (typeof f.endColumn === "number") {
+          sf.endColumn = this.convertDebuggerColumnToClient(f.endColumn);
+        }
 
         return sf;
       }),

@@ -52,9 +52,9 @@ const nativeImport = new Function("specifier", "return import(specifier)") as (
  * Instrumenta un archivo .bat para facilitar su depuración
  *
  * @param path Path de archivo .bat
+ * @param tmpDir Directorio en tmp donde se guardan los pipes temporales
  * @returns Archivo .bat modificado para facilitar su depuracion
  */
-
 export async function instrumentBatch(
   path: string,
   tmpDir: string,
@@ -472,6 +472,7 @@ function isInputCommand(node: Parser.SyntaxNode): boolean {
  *
  * @param callTargets Llamadas CALL detectadas en el archivo.
  * @param sourcePath Ruta del archivo Batch que contiene las llamadas.
+ * @param tmpDir Directorio en tmp donde se guardan los pipes temporales
  * @returns Mapa que relaciona cada línea CALL con la ruta instrumentada.
  */
 async function instrumentExternalCalls(

@@ -293,7 +293,7 @@ export class BatchRuntime extends EventEmitter {
   private handleStdout(data: Buffer | string) {
     this.stdoutBuffer += data.toString();
     const lines = this.stdoutBuffer.split(/\r?\n/);
-    this.stdoutBuffer = (lines.length > 1 ? lines.pop() : undefined) ?? "";
+    this.stdoutBuffer = lines.pop() ?? "";
 
     for (const line of lines) {
       this.outputQueue.push(line);
@@ -401,6 +401,12 @@ export class BatchRuntime extends EventEmitter {
         default:
           this.handleDefaultOutput(line);
       }
+    }
+
+    // Si estamos esperando input
+    if (this.isWaitingForInput && this.stdoutBuffer.length > 0) {
+      this.handleDefaultOutput(this.stdoutBuffer);
+      this.stdoutBuffer = "";
     }
 
     if (this.isProcessExited && this.outputQueue.length === 0) {
@@ -590,7 +596,7 @@ export class BatchRuntime extends EventEmitter {
       this.sendEvent(
         "output",
         "out",
-        line + "\n",
+        line,
         this._sourceFile,
         this.currentLine,
         0,
